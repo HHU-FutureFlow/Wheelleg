@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "projectId": "project_1c20792b-82d4-4cbe-8cf0-437e0c68705b",
   "title": "十维轮腿底盘 · 工程地图",
-  "revision": 109,
+  "revision": 112,
   "rootSceneId": "root",
   "sourceRoots": {
     "firmware": {
@@ -15,7 +15,7 @@
         "sceneId": "root",
         "id": "command",
         "label": "遥控与命令生成",
-        "description": "普通固件启用。SBUS、DBUS 与 VT‑02 的命令仲裁。SBUS 同时发布独立的跳跃和触阶意图。",
+        "description": "普通固件的 SBUS、DBUS 与 VT‑02 命令仲裁。SBUS 另发收腿停放、跳跃和触阶意图。",
         "kind": "input",
         "status": "implemented",
         "sourceRefs": [
@@ -23,9 +23,9 @@
             "rootId": "firmware",
             "path": "application/cmd/robot_cmd.c",
             "line": 402,
-            "endLine": 476,
+            "endLine": 485,
             "symbol": "RobotCMDTask / ChassisControlSet",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -39,7 +39,7 @@
         "metadata": {
           "explanation": {
             "receives": "遥控器、VT‑02 键鼠帧。",
-            "process": "解码并仲裁遥控与键鼠，处理行驶许可、腿长挡位和急停。SBUS 在线时单独读取跳跃左杆和 SW1。",
+            "process": "按遥控在线状态仲裁，解码并发布行驶、腿长、SW0 收腿停放、SW1 触阶、跳跃与急停指令。",
             "produces": "每轮发布底盘命令。",
             "decisions": [
               "遥控器在线 → 独占命令。",
@@ -68,10 +68,10 @@
           {
             "rootId": "firmware",
             "path": "application/robot_def.h",
-            "line": 209,
-            "endLine": 224,
+            "line": 216,
+            "endLine": 232,
             "symbol": "Chassis_Ctrl_Cmd_s",
-            "revision": "a2b6813"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -96,10 +96,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 633,
-            "endLine": 1019,
+            "line": 662,
+            "endLine": 1154,
             "symbol": "ChassisTask",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -224,10 +224,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 126,
-            "endLine": 144,
+            "line": 129,
+            "endLine": 147,
             "symbol": "ChassisDbgUpdate",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -278,10 +278,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 219,
-            "endLine": 234,
+            "line": 222,
+            "endLine": 237,
             "symbol": "ChassisInit",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -567,7 +567,7 @@
         "sceneId": "command-path",
         "id": "rcIntent",
         "label": "遥控挡位与摇杆",
-        "description": "SW0 急停、SW1 触阶、SW2 腿长、SW3 行驶。",
+        "description": "SW0 收腿零力/恢复、SW1 触阶、SW2 腿长、SW3 行驶。",
         "kind": "control",
         "status": "implemented",
         "sourceRefs": [
@@ -586,17 +586,26 @@
             "symbol": "跳跃命令 re-arm",
             "revision": "2026-11-21 合并工作区",
             "endLine": 286
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/cmd/robot_cmd.c",
+            "line": 229,
+            "endLine": 244,
+            "symbol": "RemoteStopSwitch",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "RC_ctrl_t 与在线状态。",
-            "process": "处理 SW0 急停、SW2 腿长、SW3 行驶。SW1 上到下递增触阶请求。启用跳跃时，CH3 左杆发布按住、有效松杆或取消。",
-            "produces": "vx 最大 1 m/s、wz 最大 2 rad/s，腿长和开窗序号。",
+            "receives": "遥控通道快照与在线状态。SBUS 的 SW0 是收腿停放开关。",
+            "process": "SW0 下挡锁存停放，同时停止行驶和跳跃输入。行驶时，SW1 上到下递增触阶请求。",
+            "produces": "vx、wz、腿长挡位、跳跃意图和开窗序号。SW0 另发运行、收腿或下挡掉线。",
             "decisions": [
-              "SW0 下 → 急停并跨掉线保持；有效遥控下→上解除两种急停。",
-              "SW3 下且许可 → 行驶；本次行驶 SW1 上经中到下 → 请求序号加一。",
-              "SW2 先过中挡 → 允许 0.15/0.25/0.35 m；掉线和急停撤销许可。"
+              "在线下挡 → 请求收腿。",
+              "下挡期间掉线 → 保持停放请求并要求立即零力。",
+              "收到上挡 → 释放停放，恢复遥控控制。",
+              "SW3 下且控制许可 → 行驶。SW2 先过中挡 → 允许改变腿长。"
             ]
           }
         }
@@ -643,9 +652,9 @@
             "rootId": "firmware",
             "path": "application/cmd/robot_cmd.c",
             "line": 402,
-            "endLine": 444,
+            "endLine": 453,
             "symbol": "ChassisControlSet",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -671,7 +680,7 @@
         "sceneId": "command-path",
         "id": "publish",
         "label": "最终模式与话题发布",
-        "description": "急停优先，单板发布 chassis_cmd。",
+        "description": "SBUS SW0 停放与键鼠、DBUS 急停分别发布。",
         "kind": "output",
         "status": "implemented",
         "sourceRefs": [
@@ -679,19 +688,20 @@
             "rootId": "firmware",
             "path": "application/cmd/robot_cmd.c",
             "line": 402,
-            "endLine": 476,
+            "endLine": 485,
             "symbol": "ChassisControlSet / RobotCMDTask",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
             "receives": "两路候选、遥控在线及锁存。",
-            "process": "从锁定默认值出发，按来源写命令并检查急停锁存。",
-            "produces": "Chassis_Ctrl_Cmd_s。",
+            "process": "选取控制来源，锁存 SBUS SW0 下挡及掉线，保留直接急停模式。",
+            "produces": "Chassis_Ctrl_Cmd_s，包括独立的停放命令。",
             "decisions": [
-              "任一急停锁存 → CHASSIS_ZERO_FORCE。",
-              "无可用行驶命令 → NO_FOLLOW 锁定。"
+              "VT‑02 B 或 DBUS 急停锁存 → CHASSIS_ZERO_FORCE。",
+              "SBUS SW0 下 → 停放；下挡掉线 → 直接零力。",
+              "无行驶许可 → 站立锁定。"
             ]
           }
         }
@@ -700,7 +710,7 @@
         "sceneId": "command-path",
         "id": "command-guide",
         "label": "接线和构建状态",
-        "description": "**源码选择**　ONE_BOARD，WHEELLEG_REMOTE_MODE=SBUS，WHEELLEG_VT02_FALLBACK=1。\n\n**运行期串口**　USART3 遥控，USART1 键鼠（RX PB7 / TX PA9）。视觉使用 USB VCP。VT‑02 模块与命令层选择是当前工作树增量，实物串口及带动力验证见 .Doc/STATUS.md。",
+        "description": "**源码选择**　ONE_BOARD，WHEELLEG_REMOTE_MODE=SBUS，WHEELLEG_VT02_FALLBACK=1。\n\n**运行期串口**　USART3 遥控，USART1 键鼠（RX PB7 / TX PA9）。视觉使用 USB VCP。VT‑02 模块与命令层选择是当前工作树增量，实物串口及带动力验证见 .Doc/STATUS.md。\n\n**SW0**　下拨收腿停放，上拨恢复。处于下挡时掉线直接保持零力。",
         "kind": "annotation",
         "status": "implemented",
         "sourceRefs": [
@@ -804,10 +814,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 146,
-            "endLine": 218,
+            "line": 149,
+            "endLine": 221,
             "symbol": "ChassisActuatorsInit",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -1275,27 +1285,44 @@
         "sceneId": "chassis-cycle",
         "id": "zero",
         "label": "零力边沿与早退",
-        "description": "CHASSIS_ZERO_FORCE 优先处理。",
+        "description": "急停或停放结束使六电机零力，控制在 LQR 之前返回。",
         "kind": "decision",
         "status": "implemented",
         "sourceRefs": [
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 299,
-            "endLine": 393,
-            "symbol": "零力急停沿+零偏标定窗口(ChassisZeroForceEdge)",
-            "revision": "59994a6"
+            "line": 304,
+            "endLine": 408,
+            "symbol": "ChassisZeroForceEdge",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 676,
+            "endLine": 710,
+            "symbol": "ChassisTask 停放零力优先级与恢复",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 914,
+            "endLine": 968,
+            "symbol": "ChassisTask 停放参考与撤力",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "chassis_cmd、上一拍模式与恢复状态。",
-            "process": "进入沿置 6 个驱动 Stop，清除登阶、跳跃、反力驻留和位置积分。退出沿恢复使能并重锚。",
-            "produces": "驱动边沿、清理事件或继续计算的命令。",
+            "receives": "遥控命令、停放完成/异常决定、恢复状态、电机反馈。",
+            "process": "进入沿停止六电机、清零六路参考并清动作锁存。停放时支持早期掉线撤力，也能在本拍参考仲裁后撤力。",
+            "produces": "停机与恢复边沿、动作清理、停放退出后的位形重判。",
             "decisions": [
-              "零力保持 → 本拍不更新观测或控制。",
-              "自起中断后重新使能 → 回上电位形判定；S7 切档用于武装。"
+              "零力保持 → 底盘任务早退。",
+              "停放结束后收到 SW0 上挡，电机反馈恢复 → 重判位形并走正常起立。",
+              "已在翻身等待时重新拨 SW0 → 沿用翻身确认。"
             ]
           }
         }
@@ -1319,18 +1346,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 664,
-            "endLine": 687,
+            "line": 724,
+            "endLine": 747,
             "symbol": "反馈读入与连杆解算(含左右取号)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 676,
-            "endLine": 685,
+            "line": 736,
+            "endLine": 745,
             "symbol": "陀螺Z零偏修正(观测段)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1362,10 +1389,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 689,
-            "endLine": 693,
+            "line": 749,
+            "endLine": 753,
             "symbol": "GRF_Update 调用",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1385,49 +1412,85 @@
         "sceneId": "chassis-cycle",
         "id": "policy",
         "label": "参考与接管仲裁",
-        "description": "生成普通参考，执行恢复、触阶与跳跃，并形成当拍输出参考。",
+        "description": "生成普通参考并仲裁恢复、触阶、跳跃与 SW0 收腿。",
         "kind": "control",
         "status": "implemented",
         "sourceRefs": [
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 395,
-            "endLine": 503,
+            "line": 424,
+            "endLine": 532,
             "symbol": "遥控目标生成(ChassisCommandTargets)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 181,
-            "endLine": 741,
+            "line": 184,
+            "endLine": 733,
             "symbol": "统一恢复状态机(Recovery_Update)",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 721,
-            "endLine": 777,
+            "line": 782,
+            "endLine": 838,
             "symbol": "台阶开窗与触阶检测",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 807,
-            "endLine": 839,
+            "line": 868,
+            "endLine": 900,
             "symbol": "ChassisTask 跳跃接入",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.h",
+            "line": 51,
+            "symbol": "leg_theta_offset_rad",
+            "revision": "0e0c0a1 + 2026-11-24 工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 996,
+            "endLine": 1017,
+            "symbol": "ChassisTask 常态平衡腿角偏置",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 724,
+            "endLine": 730,
+            "symbol": "Recovery_Update 当拍基础摆角零目标",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 914,
+            "endLine": 968,
+            "symbol": "ChassisTask 停放参考与撤力",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "模式命令、底盘观测、原始离地位。",
-            "process": "生成站立与行驶参考，执行自起与登阶。跳跃单独读命令和双侧离地条件，给腿长与 LQR 提供相位参考。",
-            "produces": "普通目标、本拍有效腿目标、左右轮受阻位、恢复参数与跳跃相位参考。",
-            "decisions": []
+            "receives": "模式命令、底盘观测、原始离地位。 EP 可调的两腿共用偏置（rad，默认 0）。",
+            "process": "生成站立与行驶参考，执行自起与登阶。跳跃单独读命令和双侧离地条件，给腿长与 LQR 提供相位参考。 在调用 LQR 前读取一次共用偏置，应用到本拍的正常平衡目标。 S4 交接当拍起，状态机给 S4/S5 两腿相同的零基础摆角目标。",
+            "produces": "普通目标、本拍有效腿目标、轮受阻位、动作参考和撤力决定。",
+            "decisions": [
+              "起立收尾完成、双轮承载且处于正常锁定站立或行驶，跳跃动作未激活时 → 左右世界系腿角目标叠加同一偏置。",
+              "其余工况 → 按恢复、离地或动作参考计算。",
+              "SW0 下挡且双腿可由平衡闭环托住 → 覆盖腿长参考，保留 LQR，停止行驶输入。",
+              "两腿实测到位持续 500 ms，或三秒超时、平衡条件丢失、反馈失效 → 当拍撤力。"
+            ]
           }
         },
         "detailSceneId": "policy-path"
@@ -1447,11 +1510,27 @@
             "endLine": 168,
             "symbol": "LQR_calc",
             "revision": "a2b6813"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 996,
+            "endLine": 1017,
+            "symbol": "ChassisTask 常态平衡腿角偏置",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 724,
+            "endLine": 730,
+            "symbol": "Recovery_Update 当拍基础摆角零目标",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "十维状态、普通/登阶参考、受阻和参考掩码、跳跃相位参考。",
+            "receives": "十维状态、普通/登阶参考、受阻和参考掩码、跳跃相位参考。 正常平衡参考可带左右共用的在线腿角偏置。 S4 交接当拍至 S5 的双腿基础摆角为零。",
             "process": "按平均腿长选择 K。跳跃相位可缩放对应反馈列。受阻侧走按侧摆矩，支撑侧选适用的反馈列。",
             "produces": "4 路原始力矩供下游模式裁决。",
             "decisions": []
@@ -1470,26 +1549,26 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 505,
-            "endLine": 568,
+            "line": 534,
+            "endLine": 597,
             "symbol": "恢复摆角 PD 和 LQR 交接(ChassisApplyRecoveryOverride)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 904,
-            "endLine": 934,
+            "line": 1039,
+            "endLine": 1069,
             "symbol": "实测腿速阻尼与腿长 PID",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 935,
-            "endLine": 985,
+            "line": 1070,
+            "endLine": 1120,
             "symbol": "承重前馈、跳跃腿力替换与差模",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1513,10 +1592,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 1012,
-            "endLine": 1019,
+            "line": 1147,
+            "endLine": 1154,
             "symbol": "VMC 映射与电机输出",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -1548,18 +1627,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 126,
-            "endLine": 144,
+            "line": 129,
+            "endLine": 147,
             "symbol": "ChassisDbgUpdate",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 881,
-            "endLine": 899,
+            "line": 996,
+            "endLine": 1034,
             "symbol": "LQR_calc 调用与输出(镜像已删,EP 直读 four_control_datas)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1575,7 +1654,7 @@
         "sceneId": "chassis-cycle",
         "id": "cycle-guide",
         "label": "每拍的执行顺序",
-        "description": "1. 读命令，处理零力，必要时早退。\n2. 采集轮/关节/惯导反馈，更新接触并重构 yaw。\n3. 生成参考，执行恢复和逐侧触阶，重算受阻侧。\n4. 算 LQR，做输出覆盖、腿力合成和 VMC。\n5. 写驱动参考，由各自任务编码发送。\n\n**观测包**是图中的连线简称。实际代码由共享量和函数实参交接。",
+        "description": "1. 读命令，处理零力，必要时早退。\n2. 采集轮/关节/惯导反馈，更新接触并重构 yaw。\n3. 生成参考，执行恢复和动作仲裁，重算受阻侧。SW0 收腿期间保留 LQR，到位或异常时本拍提前撤力。\n4. 算 LQR，做输出覆盖、腿力合成和 VMC。\n5. 写驱动参考，由各自任务编码发送。\n\n**观测包**是图中的连线简称。实际代码由共享量和函数实参交接。",
         "kind": "annotation",
         "status": "implemented",
         "sourceRefs": [],
@@ -1614,10 +1693,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 664,
-            "endLine": 674,
+            "line": 724,
+            "endLine": 734,
             "symbol": "左右反馈取号",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1750,26 +1829,26 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 41,
-            "endLine": 53,
+            "line": 43,
+            "endLine": 55,
             "symbol": "偏航观测来源说明(文件头)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 351,
-            "endLine": 382,
+            "line": 364,
+            "endLine": 395,
             "symbol": "零力态两段式零偏标定(ChassisZeroForceEdge 内)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 676,
-            "endLine": 685,
+            "line": 736,
+            "endLine": 745,
             "symbol": "零偏修正应用(观测段,yaw 增量积分/dyaw 直减)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1792,10 +1871,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 664,
-            "endLine": 703,
+            "line": 724,
+            "endLine": 763,
             "symbol": "ChassisTask 观测段",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -1990,10 +2069,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 395,
-            "endLine": 503,
+            "line": 424,
+            "endLine": 532,
             "symbol": "挡位斜坡与行驶参考(ChassisCommandTargets)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2004,7 +2083,8 @@
             "decisions": [
               "松杆/锁定 → ds=0，位置/航向按各自进入规则保持。",
               "拍初有受保护离地位 → 暂停挡位跟随和航向积分，ds=0。",
-              "NONE 站立测试 → 除进入沿冻结 yaw 外目标为零，腿长由恢复阶段设定。"
+              "NONE 站立测试 → 除进入沿冻结 yaw 外目标为零，腿长由恢复阶段设定。",
+              "收腿期间 → 保持停放进入时的位姿参考，暂停遥控挡位跟踪。"
             ]
           }
         }
@@ -2021,17 +2101,25 @@
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
             "line": 40,
-            "endLine": 105,
+            "endLine": 101,
             "symbol": "恢复与保护参数区(rec_*/prot_*)",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + 2026-11-24 工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 181,
-            "endLine": 741,
+            "line": 184,
+            "endLine": 716,
             "symbol": "统一恢复状态机及 T3 监控(Recovery_Update)",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 156,
+            "endLine": 163,
+            "symbol": "Recovery_RestartDetect",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2058,10 +2146,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 721,
-            "endLine": 777,
+            "line": 782,
+            "endLine": 838,
             "symbol": "检测窗口与同拍接管",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -2117,18 +2205,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 236,
-            "endLine": 251,
+            "line": 239,
+            "endLine": 254,
             "symbol": "ChassisProtectedAirMask",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 793,
-            "endLine": 850,
+            "line": 854,
+            "endLine": 911,
             "symbol": "轮受阻位与重锚",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2147,43 +2235,61 @@
         "sceneId": "policy-path",
         "id": "commit-refs",
         "label": "参考与本拍门控出口",
-        "description": "从常规十维目标派生本拍有效参考。",
+        "description": "仲裁各动作的实时参考。SW0 收腿由平衡 LQR 托住。",
         "kind": "output",
         "status": "implemented",
         "sourceRefs": [
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 745,
-            "endLine": 800,
+            "line": 806,
+            "endLine": 861,
             "symbol": "台阶接管、控制目标与掩码",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 807,
-            "endLine": 851,
+            "line": 868,
+            "endLine": 912,
             "symbol": "动作相位与轮门控",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 807,
-            "endLine": 841,
+            "line": 868,
+            "endLine": 902,
             "symbol": "跳跃参考与分侧掩码",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 914,
+            "endLine": 968,
+            "symbol": "ChassisTask 停放参考与撤力",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_park.c",
+            "line": 31,
+            "endLine": 108,
+            "symbol": "ChassisPark_Update",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
             "receives": "恢复上下文、逐侧动作目标、惯导、受阻位与交接条件。",
-            "process": "登阶侧覆盖摆角、摆速和长度。跳跃生成双侧长度参考和分相反馈设置，轮端受阻位继续来自分侧 GRF 与登阶动作。",
-            "produces": "普通目标、有效控制目标、受阻位、恢复和跳跃参考。",
+            "process": "处理登阶侧、跳跃相位和受阻位。SW0 收腿从实测腿长按默认 0.20 m/s 向 0.13 m 收短。",
+            "produces": "本拍有效参考、摩擦速度参考、轮受阻位，以及停放撤力决定。",
             "decisions": [
               "普通空侧 → 用悬空回正目标。",
-              "登阶接管拍 → 短腿目标不跳，后续回 S5 升腿。"
+              "登阶接管拍 → 短腿目标不跳，后续回 S5 升腿。",
+              "双侧实测 ≤0.14 m 连续 500 ms → 撤力；3 s 超时或平衡/反馈失效也撤力。",
+              "收腿途中收到上挡且状态有效 → 从原有起立阶段接回。"
             ]
           }
         }
@@ -2224,17 +2330,25 @@
         "sceneId": "recovery-path",
         "id": "s0",
         "label": "S0 · 上电位形判定",
-        "description": "双腿 >0.05 m 连续 50 拍才判定。",
+        "description": "上电或 SW0 停放恢复后判定实际姿态。双腿 >0.05 m 连续 50 拍才分流。",
         "kind": "decision",
         "status": "implemented",
         "sourceRefs": [
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 181,
-            "endLine": 244,
+            "line": 184,
+            "endLine": 247,
             "symbol": "有效观测驻留和四路分流",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 156,
+            "endLine": 163,
+            "symbol": "Recovery_RestartDetect",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2261,10 +2375,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 354,
-            "endLine": 400,
+            "line": 357,
+            "endLine": 403,
             "symbol": "PRS_EXTEND",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2290,10 +2404,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 402,
-            "endLine": 448,
+            "line": 405,
+            "endLine": 451,
             "symbol": "PRS_ALIGN",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2319,10 +2433,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 450,
-            "endLine": 529,
+            "line": 453,
+            "endLine": 532,
             "symbol": "PRS_PUSH",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2348,10 +2462,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 531,
-            "endLine": 575,
+            "line": 534,
+            "endLine": 578,
             "symbol": "PRS_QUICK",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2377,25 +2491,33 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 577,
-            "endLine": 620,
+            "line": 580,
+            "endLine": 611,
             "symbol": "PRS_LQR_RAMP",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 550,
-            "endLine": 568,
+            "line": 579,
+            "endLine": 597,
             "symbol": "摆矩混合(LQR 交接)",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 724,
+            "endLine": 730,
+            "symbol": "Recovery_Update 当拍基础摆角零目标",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "实测 s/yaw、世界系摆角和阶段时间。",
-            "process": "锁定低腿长与初始世界系摆角；重启 GRF 静默，逐步提高 LQR 权重。",
-            "produces": "PD/LQR 混合参数与 S5 入口。",
+            "receives": "两腿到位的交接条件、实测 s/yaw 和阶段时间。",
+            "process": "从交接当拍起，LQR 使用左右零世界系摆角参考。保持低腿长，重启 GRF 静默，让 PD 摆矩逐步退出、LQR 输出逐步增大。",
+            "produces": "零基础摆角目标、PD/LQR 混合参数和 S5 入口。",
             "decisions": [
               "斜坡达到 1 → S5 闭环升腿。"
             ]
@@ -2413,18 +2535,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 246,
-            "endLine": 325,
+            "line": 249,
+            "endLine": 328,
             "symbol": "PRS_FLIP",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 134,
-            "endLine": 147,
+            "line": 130,
+            "endLine": 143,
             "symbol": "零力确认沿(Recovery_NotifyZeroForceEnter)",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + 2026-11-24 工作区"
           }
         ],
         "metadata": {
@@ -2433,7 +2555,7 @@
             "process": "等待期出力闸全零；武装后轮矩保持零，腿摆追赶并逐步伸长。",
             "produces": "翻身参考，达到退段条件后进 S1。",
             "decisions": [
-              "观察到切入零力再退出，或 prot_force_arm → 武装。",
+              "在翻身等待时重新拨 SW0，或直接急停切入再退出，或 prot_force_arm → 武装。",
               "俯仰与两腿摆角入窗连续 500 拍 → S1；超时回到脱力等待。"
             ]
           }
@@ -2450,28 +2572,36 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 621,
-            "endLine": 702,
+            "line": 612,
+            "endLine": 677,
             "symbol": "PRS_DONE",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 724,
-            "endLine": 742,
+            "line": 785,
+            "endLine": 803,
             "symbol": "触阶许可",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 724,
+            "endLine": 730,
+            "symbol": "Recovery_Update 当拍基础摆角零目标",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "实测腿长、Pitch、已锚定的腿摆目标和挡位斜坡。",
-            "process": "目标长度每拍增 0.0002 m，世界系摆角收零，俯仰回正时一次性重锚。",
+            "receives": "实测腿长、Pitch、挡位斜坡和起立重锚状态。",
+            "process": "目标长度每拍增 0.0002 m，左右世界系基础摆角为零，俯仰回正时重锚 s/yaw。",
             "produces": "站立/行驶参考、起立结束标志与开窗许可。",
             "decisions": [
               "双腿到顶 → 转挡位斜坡。",
-              "双腿到顶、已重锚、摆角收零且行驶 → 允许触阶开窗。"
+              "双腿到顶、已重锚且处于行驶 → 允许触阶开窗。"
             ]
           }
         }
@@ -2487,18 +2617,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 577,
-            "endLine": 702,
+            "line": 580,
+            "endLine": 677,
             "symbol": "恢复参考写回(S4/S5)",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 881,
-            "endLine": 1010,
+            "line": 996,
+            "endLine": 1145,
             "symbol": "恢复参考下游使用",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2521,18 +2651,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 86,
-            "endLine": 105,
+            "line": 82,
+            "endLine": 101,
             "symbol": "翻倒保护参数",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + 2026-11-24 工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis_recovery.c",
-            "line": 715,
-            "endLine": 741,
+            "line": 690,
+            "endLine": 716,
             "symbol": "运行中翻倒监控",
-            "revision": "d458f8d"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2550,7 +2680,7 @@
         "sceneId": "recovery-path",
         "id": "fsm-guide",
         "label": "状态、角度与轮输出",
-        "description": "**S0–S7** 是自起/恢复阶段，方框题名写出实际动作。橙色为判定，紫色为动作。虚线是状态转移。\n\nS1/S2/S3/S6 和已武装 S7 走体系角 PD，轮矩清零；S4 蹲姿交接；S5 全闭环起立。S0 与未武装 S7 为全零闸。\n\n急停从自起段恢复回 S0；S7 的急停进入沿用作翻身确认。",
+        "description": "**S0–S7** 是自起/恢复阶段，方框题名写出实际动作。橙色为判定，紫色为动作。虚线是状态转移。\n\nS1/S2/S3/S6 和已武装 S7 走体系角 PD，轮矩清零；S4 蹲姿交接；S5 全闭环起立。S0 与未武装 S7 为全零闸。\n\n停放零力解除后由 S0 重新判姿。在 S7 等待时重新拨 SW0 才确认翻身，收腿中途发生翻倒不会自动武装。",
         "kind": "annotation",
         "status": "implemented",
         "sourceRefs": [],
@@ -2589,10 +2719,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 721,
-            "endLine": 752,
+            "line": 782,
+            "endLine": 813,
             "symbol": "开窗条件",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2759,10 +2889,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 745,
-            "endLine": 800,
+            "line": 806,
+            "endLine": 861,
             "symbol": "双侧接管与受阻位重算",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2787,10 +2917,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 853,
-            "endLine": 880,
+            "line": 968,
+            "endLine": 995,
             "symbol": "动作侧参考覆盖",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -2892,11 +3022,27 @@
             "endLine": 95,
             "symbol": "位置软死区",
             "revision": "a2b6813"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis.c",
+            "line": 996,
+            "endLine": 1017,
+            "symbol": "ChassisTask 常态平衡腿角偏置",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+          },
+          {
+            "rootId": "firmware",
+            "path": "application/chassis/chassis_recovery.c",
+            "line": 724,
+            "endLine": 730,
+            "symbol": "Recovery_Update 当拍基础摆角零目标",
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "十维状态、恢复改写后的普通目标。",
+            "receives": "十维状态、恢复改写后的普通目标。 正常平衡时使用已叠加共用偏置的左右目标角。 进入 S4 的当拍和 S5 统一从零基础摆角计算。",
             "process": "实测减目标形成十维误差。跳跃相位或可选常态位置保持启用时，位移误差使用 2 cm 软死区。",
             "produces": "x[10]。",
             "decisions": []
@@ -3035,18 +3181,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 513,
-            "endLine": 549,
+            "line": 542,
+            "endLine": 578,
             "symbol": "PD 替换",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 550,
-            "endLine": 568,
+            "line": 579,
+            "endLine": 597,
             "symbol": "平衡接管保持分量",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3069,10 +3215,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 505,
-            "endLine": 568,
+            "line": 534,
+            "endLine": 597,
             "symbol": "纯 PD、混合和 LQR",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3103,10 +3249,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 904,
-            "endLine": 934,
+            "line": 1039,
+            "endLine": 1069,
             "symbol": "长度刚度与实测速度阻尼",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -3137,26 +3283,26 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 935,
-            "endLine": 957,
+            "line": 1070,
+            "endLine": 1092,
             "symbol": "重力前馈与差动横滚",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.h",
             "line": 37,
-            "endLine": 60,
+            "endLine": 61,
             "symbol": "腿力与横滚参数(LEG_GRAVITY_FF/腿长级联/Roll 补偿声明)",
-            "revision": "700e4ea"
+            "revision": "0e0c0a1 + 2026-11-24 工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 958,
-            "endLine": 972,
+            "line": 1093,
+            "endLine": 1107,
             "symbol": "跳跃轴向力替换",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3179,10 +3325,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 991,
-            "endLine": 1010,
+            "line": 1126,
+            "endLine": 1145,
             "symbol": "out_gate",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3278,10 +3424,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 576,
-            "endLine": 605,
+            "line": 605,
+            "endLine": 634,
             "symbol": "四关节前馈与下发",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3308,10 +3454,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 596,
-            "endLine": 605,
+            "line": 625,
+            "endLine": 634,
             "symbol": "DMMotorSetCtrlMode / DMMotorSetRef",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3334,10 +3480,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 607,
-            "endLine": 632,
+            "line": 636,
+            "endLine": 661,
             "symbol": "轮门控、计划速度与下发",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -3371,10 +3517,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 628,
-            "endLine": 630,
+            "line": 657,
+            "endLine": 659,
             "symbol": "DJIMotorSetRef",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -3445,10 +3591,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 146,
-            "endLine": 218,
+            "line": 149,
+            "endLine": 221,
             "symbol": "ChassisActuatorsInit",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3489,10 +3635,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 146,
-            "endLine": 218,
+            "line": 149,
+            "endLine": 221,
             "symbol": "ChassisActuatorsInit",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           }
         ],
         "metadata": {
@@ -3661,10 +3807,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 148,
-            "endLine": 207,
+            "line": 151,
+            "endLine": 210,
             "symbol": "4 个关节实例",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -3695,10 +3841,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 210,
-            "endLine": 218,
+            "line": 213,
+            "endLine": 221,
             "symbol": "两轮 PowerControlInit",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -3829,10 +3975,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 126,
-            "endLine": 144,
+            "line": 129,
+            "endLine": 147,
             "symbol": "ChassisDbgUpdate",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -4395,10 +4541,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 807,
-            "endLine": 839,
+            "line": 868,
+            "endLine": 900,
             "symbol": "ChassisTask 跳跃接入",
-            "revision": "59994a6"
+            "revision": "0e0c0a1 + SW0 收腿零力工作区"
           },
           {
             "rootId": "firmware",
@@ -4585,7 +4731,7 @@
         "shape": "",
         "coordinateFrame": "",
         "order": 0,
-        "description": "vx、wz、模式、腿长挡位和开窗序号。",
+        "description": "行驶速度、模式、腿长、动作请求和 SBUS 停放命令。",
         "multiplicity": "many"
       },
       "mail_i_cmd": {
@@ -5248,7 +5394,7 @@
         "shape": "",
         "coordinateFrame": "",
         "order": 0,
-        "description": "vx、wz、模式、腿长挡位和开窗序号。",
+        "description": "行驶速度、模式、腿长、动作请求和 SBUS 停放命令。",
         "multiplicity": "many"
       },
       "binding_command_o_cmd": {
@@ -5667,7 +5813,7 @@
         "shape": "",
         "coordinateFrame": "",
         "order": 0,
-        "description": "vx、wz、模式、腿长挡位和开窗序号。",
+        "description": "行驶速度、模式、腿长、动作请求和 SBUS 停放命令。",
         "multiplicity": "one"
       },
       "zero_o_enable": {
@@ -11507,6 +11653,59 @@
         "description": "",
         "multiplicity": "one",
         "parentPortId": "policy_o_friction"
+      },
+      "zero_i_parkStop": {
+        "id": "zero_i_parkStop",
+        "nodeId": "zero",
+        "direction": "input",
+        "label": "停放撤力",
+        "dataType": "控制边沿",
+        "unit": "",
+        "shape": "",
+        "coordinateFrame": "",
+        "order": 1,
+        "description": "双腿到位或收腿异常，当拍停止六电机。",
+        "multiplicity": "one"
+      },
+      "policy_o_parkStop": {
+        "id": "policy_o_parkStop",
+        "nodeId": "policy",
+        "direction": "output",
+        "label": "停放撤力",
+        "dataType": "控制边沿",
+        "unit": "",
+        "shape": "",
+        "coordinateFrame": "",
+        "order": 9,
+        "description": "双腿到位或收腿异常，当拍停止六电机。",
+        "multiplicity": "many"
+      },
+      "commit-refs_o_parkStop": {
+        "id": "commit-refs_o_parkStop",
+        "nodeId": "commit-refs",
+        "direction": "output",
+        "label": "停放撤力",
+        "dataType": "控制边沿",
+        "unit": "",
+        "shape": "",
+        "coordinateFrame": "",
+        "order": 9,
+        "description": "双腿到位或收腿异常，当拍停止六电机。",
+        "multiplicity": "many"
+      },
+      "binding_policy_o_parkStop": {
+        "id": "binding_policy_o_parkStop",
+        "nodeId": "boundary_output_policy-path",
+        "direction": "input",
+        "label": "停放撤力",
+        "dataType": "控制边沿",
+        "unit": "",
+        "shape": "",
+        "coordinateFrame": "",
+        "order": 0,
+        "description": "",
+        "multiplicity": "one",
+        "parentPortId": "policy_o_parkStop"
       }
     },
     "edges": {
@@ -11742,7 +11941,7 @@
         "label": "底盘命令",
         "kind": "data",
         "condition": "",
-        "description": "vx、wz、模式、腿长挡位和开窗序号。"
+        "description": "行驶速度、模式、腿长、动作请求和 SBUS 停放命令。"
       },
       "edge_027": {
         "id": "edge_027",
@@ -11886,7 +12085,7 @@
         "label": "底盘命令",
         "kind": "data",
         "condition": "",
-        "description": "vx、wz、模式、腿长挡位和开窗序号。"
+        "description": "行驶速度、模式、腿长、动作请求和 SBUS 停放命令。"
       },
       "edge_043": {
         "id": "edge_043",
@@ -11903,8 +12102,8 @@
         "targetPortId": "policy_i_enabledCmd",
         "label": "通过零力门的命令",
         "kind": "control",
-        "condition": "退出零力或原本非零力",
-        "description": ""
+        "condition": "任务拍初通过零力门",
+        "description": "收腿进行中继续更新观测和参考。"
       },
       "edge_045": {
         "id": "edge_045",
@@ -12930,7 +13129,7 @@
         "label": "驱动停机/恢复",
         "kind": "control",
         "condition": "零力模式切换",
-        "description": "S7 读取切零力确认，其他恢复段退出急停会回 S0。"
+        "description": "停放解除后重判位形。已在 S7 等待时重新拨 SW0 用于翻身确认。"
       },
       "edge_159": {
         "id": "edge_159",
@@ -12956,7 +13155,7 @@
         "targetPortId": "s0_i_enable",
         "label": "驱动停机/恢复",
         "kind": "control",
-        "condition": "自起流程中断后的重新使能",
+        "condition": "停放解除或自起流程中断后重新使能",
         "description": ""
       },
       "edge_162": {
@@ -14137,6 +14336,24 @@
         "kind": "data",
         "condition": "",
         "description": "两腿有效长度、每拍计划长度增量和摆速，以及获准的前进速度和转向速度。"
+      },
+      "park-stop-policy": {
+        "id": "park-stop-policy",
+        "sourcePortId": "commit-refs_o_parkStop",
+        "targetPortId": "binding_policy_o_parkStop",
+        "label": "停放撤力",
+        "kind": "control",
+        "condition": "停放实测到位或异常",
+        "description": "停放判定触发后进入零力门。"
+      },
+      "park-stop-zero": {
+        "id": "park-stop-zero",
+        "sourcePortId": "policy_o_parkStop",
+        "targetPortId": "zero_i_parkStop",
+        "label": "停放撤力",
+        "kind": "control",
+        "condition": "本拍直接撤力并早退",
+        "description": "停放判定触发后进入零力门。"
       }
     },
     "groups": {},
@@ -14150,7 +14367,7 @@
         "id": "command-path",
         "ownerNodeId": "command",
         "label": "遥控与命令生成",
-        "description": "遥控帧和键鼠帧双路接收，在 5 ms 命令任务内统一仲裁。"
+        "description": "遥控和键鼠输入、控制源切换、SBUS 停放请求与直接急停。"
       },
       "boot-path": {
         "id": "boot-path",
@@ -14168,7 +14385,7 @@
         "id": "chassis-cycle",
         "ownerNodeId": "control",
         "label": "底盘每拍信号流",
-        "description": "正常拍由观测、参考仲裁、十维反馈和输出组成。零力路径在读取底盘命令后早退。"
+        "description": "每拍由命令、观测、参考仲裁、十维反馈和输出组成。停放到位从参考仲裁返回零力门。"
       },
       "observe-path": {
         "id": "observe-path",
@@ -14186,13 +14403,13 @@
         "id": "policy-path",
         "ownerNodeId": "policy",
         "label": "参考、恢复与轮控归属",
-        "description": "把十维参考、腿长参考与逐侧动作的优先级放到同一张图。"
+        "description": "生成常规参考和各动作参考，决定每侧轮控归属及停放撤力。"
       },
       "recovery-path": {
         "id": "recovery-path",
         "ownerNodeId": "recovery",
         "label": "自起、翻身与起立 S0–S7",
-        "description": "虚线代表状态转移。启动时按位形分流，输出策略在底盘力矩合成处执行。"
+        "description": "上电和停放后从姿态判定进入原有自起路线，虚线代表状态转移。"
       },
       "climb-path": {
         "id": "climb-path",

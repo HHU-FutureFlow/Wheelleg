@@ -1,6 +1,6 @@
 #include "chassis_recovery.h"
 #include "chassis.h"         /* ten_balance_observe / ten_targets / chassis_IMU_data */
-#include "chassis_friction.h" /* LegFrictionPlan_s / CHASSIS_TICK_S */
+#include "chassis_friction.h" /* LegFrictionPlan_s */
 #include "chassis_utils.h"   /* rec_wrap_pi / ChaseReferenceSpeed */
 #include "chassis_step_leg.h" /* STEP_LEG_READY / step_leg_motion */
 #include "grf_observer.h"    /* GRF_RestartAirDelay / GRF_ClearAirState */
@@ -24,9 +24,9 @@ extern volatile LegFrictionPlan_s plan_l, plan_r;
  *      见态3 块内), 轮心进入机体下半圆后腿长随体系角联动收短(拟合关系见态3 块内),
  *      腿角到 θ_end 时
  *      腿长同步到 rec_l_low —— 髋被顶起的高度全程不超过终点蹲姿, 低重心交接。
- *   -> 态4 腿角进阈值直接切 LQR(输出斜坡 0.4s, θ 目标锚定后恒定, 腿长保持蹲姿)
+ *   -> 态4 腿角到位后交接给 LQR(输出斜坡 0.4s, 两腿基础 θ 目标为零, 腿长保持蹲姿)
  *   -> 态5 起立+完成: 腿长目标以 rec_lift_rate 斜坡升回 rec_l_rise(闭环下起立),
- *      θ 目标收零, pitch 回正后重锚 s/yaw。
+ *      pitch 回正后重锚 s/yaw。
  *   -> 态6 折叠位形反向快转: 态0 判定"双腿轮心已在髋下方带内且腿长已收拢"
  *      (断电常停折叠态, 亦即已删 FOLD->STAND 起立机的工作位形)时, 不走伸腿
  *      顶起长路, 允许沿与规定方向相反(顺时针)的最短路快速转到 θ_end, 腿长
@@ -60,11 +60,7 @@ volatile uint16_t rec_stage_timeout = 8000; /* 8s @1kHz */
 /* ---- 态4 LQR 输出斜坡 ---- */
 volatile float rec_lqr_ramp_t = 0.4f;     /* 斜坡时长 s */
 volatile float rec2_ramp      = 0.0f;     /* ep 可读: 斜坡乘子 0~1 */
-volatile float rec_done_zero_rate = 0.5f; /* 态5 腿角目标收零速率 rad/s */
-/* 态4 进入沿锚定世界系 θ 目标=当前实测后【恒定】, S4 期间不收零:
- * 142335 CSV 实测: PD 未撤+轮未使能时收零会把腿拉过竖直顶点 -> 必然向后翻倒。
- * 态5(LQR 已接管+轮已使能)才由状态机以 rec_done_zero_rate 斜坡收零 ——
- * 普通遥控模式正常路径不写 θ 目标, 不收零会一直维持锚定非零角(歪着站)。 */
+volatile float rec_done_zero_rate = 0.5f; /* rad/s，恢复段关节摩擦前馈的参考摆速尺度 */
 /* ---- 低重心交接/折叠快转（2026-11-14）----
  * 依据: 已删的 FOLD->STAND 起立机(git 0f00739)证明 (轮心在髋下方, L≈0.11)
  * 的低位位形可以稳定起立 —— 低位交接重心低、LQR 捕获带大。 */
@@ -118,7 +114,7 @@ static float    ext_l = 0.25f, ext_r = 0.25f;      /* 态1 腿长斜坡值 */
 static float    cont_l = 0.0f, cont_r = 0.0f;      /* 连续实测角(体系, 不 wrap) */
 volatile float  cur_l = 0.0f, cur_r = 0.0f;        /* 当前摆角目标(连续, 覆盖段 PD 用; 主流程输出覆盖读) */
 static float    end_l = 0.0f, end_r = 0.0f;        /* 当前段终点角 */
-volatile float  rec_tht_l = 0.0f, rec_tht_r = 0.0f;/* 态4 锚定/态5 收零的世界系 θ 目标(主流程台阶开窗/跳跃门控读) */
+volatile float  rec_tht_l = 0.0f, rec_tht_r = 0.0f; /* 态4/5 世界系基础腿角目标，保留 EP 和主流程门控符号 */
 static float    len_cmd_l = 0.25f, len_cmd_r = 0.25f;/* 态3 联动收腿目标(限斜率后) */
 static float    lift_l = 0.25f, lift_r = 0.25f;    /* 态5 起立腿长斜坡值 */
 /* 态7 翻身段状态 */
@@ -153,10 +149,17 @@ void Recovery_NotifyZeroForceExit(void)
     if ((prone_rec_state >= PRS_EXTEND && prone_rec_state <= PRS_LQR_RAMP)
         || prone_rec_state == PRS_QUICK)
     {
-        prone_rec_state = PRS_DETECT;
-        rec6_anchor = 0;
-        prot_armed = 0;
+        Recovery_RestartDetect();
     }
+}
+
+void Recovery_RestartDetect(void)
+{
+    prone_rec_state = PRS_DETECT;
+    prone_valid = 0;
+    lift_anchor = lift_top = rec6_anchor = 0;
+    prot_armed = prot_seen_zf = 0;
+    prot_cnt = 0;
 }
 
 uint8_t Recovery_StepTakeover(void)
@@ -221,10 +224,10 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
                     prone_rec_state = PRS_QUICK;
                 }
                 else if (L_avg < 0.13f ||
-                         fabsf(l_theta_body) > 0.6f ||
-                         fabsf(r_theta_body) > 0.6f ||
-                         fabsf(pitch_rad) > 0.5f ||
-                         fabsf(roll_rad) > 0.6f)
+                         fabsf(l_theta_body) > REC_UPRIGHT_THETA_RAD ||
+                         fabsf(r_theta_body) > REC_UPRIGHT_THETA_RAD ||
+                         fabsf(pitch_rad) > REC_UPRIGHT_PITCH_RAD ||
+                         fabsf(roll_rad) > REC_UPRIGHT_ROLL_RAD)
                 {
                     prone_rec_state = PRS_EXTEND;
                 }
@@ -334,11 +337,11 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
      *   转向髋下后方(体系角 rec_theta_end, 轮心后置对准重心, 交接零冲), 轮心
      *   进入机体下半圆后腿长随体系角联动收短, 到位时同步到蹲姿 rec_l_low(见块内拟合)。
      *   腿角只看体系角, 机体/车头滑动无关。
-     * 态4 LQR 斜坡: 腿角进阈值直接切——进入沿重锚定 s/yaw + 世界系 θ 目标=
-     *   实测锚定后【恒定】(收零会跨顶翻倒, 142335 实锤); 输出=PD×(1−ramp)+LQR×ramp
+     * 态4 LQR 斜坡: 腿角到位后交接，进入沿重锚定 s/yaw，LQR 世界系摆角目标为零。
+     *   输出=PD×(1−ramp)+LQR×ramp
      *   混合(纯 ramp 交接会撤掉撑重 PD 力导致塌, 15:3x 实锤)。腿长保持蹲姿。
      * 态5 起立+完成: 腿长目标以 rec_lift_rate 斜坡升回 rec_l_rise(闭环下起立),
-     *   θ 目标由锚定值斜坡收零, 轮已使能; pitch 回正后重锚 s/yaw 消回程。
+     *   轮已使能，pitch 回正后重锚 s/yaw 消回程。
      * 设计原则: 每段一个目标硬怼到位, 无卡滞/重试/静定确认,
      *   仅保留速率斜坡(防弹车)+段超时(安全兜底)+出口驻留(防抖)。 */
 
@@ -578,31 +581,19 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
     {
         if (!rec6_anchor)
         {
-            /* 进入沿: 重锚定 s/yaw(清 PD 段轮子自由滚动的里程漂移)
-             * + 世界系 θ 目标锚定当前实测后恒定(LQR 摆角误差 0 起步, 不收零——
-             * 142335 实测: PD 未撤+LQR 未接管时收零会拉腿跨过竖直顶点, 必然向后翻倒。
-             * 锚定值存档供 S5 斜坡收零起点)。 */
+            /* 进入沿重锚 s/yaw，清除 PD 段轮子自由滚动积累的里程。 */
             ten_targets.s_target   = ten_balance_observe.s;
             ten_targets.yaw_target = ten_balance_observe.yaw;
-            ten_targets.l_theta_target  = ten_balance_observe.l_theta;
-            ten_targets.r_theta_target  = ten_balance_observe.r_theta;
-            rec_tht_l = ten_balance_observe.l_theta;
-            rec_tht_r = ten_balance_observe.r_theta;
             ten_targets.l_dtheta_target = 0.0f;
             ten_targets.r_dtheta_target = 0.0f;
             rec2_ramp = 0.0f;
             /* 重启 GRF 死延时+清悬空锁存: S1/S2 趴地位形锁存的 air=1 不清会
              * 带病进 S5(Tw 清零+Tp 降维站不起来); S4->S5 拉起瞬态与上电垫高
-             * 起立同类, 用 3s 静默期盖住交接+收零+拉起全程, 之后保护恢复在线 */
+             * 起立同类, 用 3s 静默期盖住交接和拉起全程, 之后保护恢复在线 */
             GRF_RestartAirDelay();
             rec6_anchor = 1;
             rec6_t = 0;
         }
-        /* θ 目标每拍重写(=锚定值恒定): STANDING_TEST 编译下目标生成块每拍写 0,
-         * 只靠进入沿锚定会被冲掉(NONE 调试编译必踩, 斜坡期等效 θ 目标=0);
-         * DRIVE/NO_FOLLOW 不写 θ, 此行等价无害。 */
-        ten_targets.l_theta_target = rec_tht_l;
-        ten_targets.r_theta_target = rec_tht_r;
         /* 蹲姿保持(2026-11-14): 态3 已联动收拢到 rec_l_low, 斜坡期腿长不动,
          * LQR 从低位平衡起步; 起立留给态5 在闭环下做。 */
         ten_targets.l_leg_length_target = rec_l_low;
@@ -667,22 +658,6 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
         }
         ten_targets.l_leg_length_target = lift_l;
         ten_targets.r_leg_length_target = lift_r;
-        /* S5 腿角目标从 S4 锚定值斜坡收 0 —— 普通遥控模式正常路径不写 θ 目标,
-         * 不接管会一直维持锚定非零角(歪着站, 外部审查实锤)。
-         * 此时 LQR 已接管+轮已使能, 小行程(≈0.25rad)闭环收零安全(与 142335
-         * 跨顶翻倒场景不同: 那是 PD 未撤+轮未使能时收零)。收到 0 停止写,
-         * θ 目标交还正常路径。 */
-        if (fabsf(rec_tht_l) > 0.01f || fabsf(rec_tht_r) > 0.01f)
-        {
-            const float before_theta_l = rec_tht_l, before_theta_r = rec_tht_r;
-            float st0 = rec_done_zero_rate * CHASSIS_TICK_S;
-            if (fabsf(rec_tht_l) > st0) rec_tht_l -= (rec_tht_l > 0.0f) ? st0 : -st0; else rec_tht_l = 0.0f;
-            if (fabsf(rec_tht_r) > st0) rec_tht_r -= (rec_tht_r > 0.0f) ? st0 : -st0; else rec_tht_r = 0.0f;
-            ten_targets.l_theta_target = rec_tht_l;
-            ten_targets.r_theta_target = rec_tht_r;
-            plan_l.theta_speed = (rec_tht_l - before_theta_l) / CHASSIS_TICK_S;
-            plan_r.theta_speed = (rec_tht_r - before_theta_r) / CHASSIS_TICK_S;
-        }
         /* 起立完成重锚 s/yaw: S4 进入沿锚的 s_target 在拉起冲刺之前, 站直后 LQR
          * 会把前冲距离原路倒拉回去(实测"前冲再回冲")。pitch 回正后一次性重锚当前
          * 位姿, 去掉回程。rec6_anchor 复用为单次标志(S4 出口/零力恢复沿/T3 触发
@@ -744,6 +719,14 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
     else
     {
         prot_cnt = 0;
+    }
+
+    /* 按本拍最终状态设参考，覆盖从 PD 刚切入 LQR 和直立上电直入 S5 的当拍。 */
+    if (prone_rec_state == PRS_LQR_RAMP || prone_rec_state == PRS_DONE)
+    {
+        rec_tht_l = rec_tht_r = 0.0f;
+        ten_targets.l_theta_target = 0.0f;
+        ten_targets.r_theta_target = 0.0f;
     }
 
     return (prone_rec_state != entry_stage);

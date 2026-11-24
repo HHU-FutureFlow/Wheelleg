@@ -22,7 +22,7 @@
 /* ===== 轮腿遥控接入模式(编译期切换,改后需重编译) =====
  * WHEELLEG_REMOTE_NONE: 不接遥控,纯站立调试。robot_cmd 每拍发布
  *   CHASSIS_STANDING_TEST,chassis 按原始硬编码基线跑(全零目标+腿长0.25m(rec_l_rise))。
- * WHEELLEG_REMOTE_SBUS: FS-i6X + iA6B (SW3两档=行驶使能, SW2三档=腿长挡, SW0两档=急停)。
+ * WHEELLEG_REMOTE_SBUS: FS-i6X + iA6B (SW3两档=行驶使能, SW2三档=腿长挡, SW0两档=收腿零力/恢复)。
  * WHEELLEG_REMOTE_DBUS: DT7 (左开关下=遥控, 右开关下=急停),解析走DBUS分支。
  * WHEELLEG_REMOTE_VT02: 仅 USART1 接收图传或串口桥的 0x0304 键鼠帧。 */
 #define WHEELLEG_REMOTE_NONE 0
@@ -205,6 +205,13 @@ typedef enum
     CHASSIS_JUMP_HELD,
 } chassis_jump_cmd_e;
 
+typedef enum
+{
+    CHASSIS_PARK_RUN = 0,
+    CHASSIS_PARK_REQUEST,
+    CHASSIS_PARK_LINK_LOST
+} chassis_park_cmd_e;
+
 // cmd发布的底盘控制数据,由chassis订阅
 typedef struct
 {
@@ -220,6 +227,7 @@ typedef struct
     //  ...
     uint32_t step_window_request; /* SBUS SW1 有效上→下时递增，底盘消费一次 */
     uint8_t jump_command;        /* chassis_jump_cmd_e，SBUS 跳跃按住、松杆或取消 */
+    uint8_t park_command;        /* chassis_park_cmd_e，SBUS SW0 停放及其掉线锁存 */
 
 } Chassis_Ctrl_Cmd_s;
 
