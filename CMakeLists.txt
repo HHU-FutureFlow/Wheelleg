@@ -116,6 +116,7 @@ if(WHEELLEG_DEBUG_MODE)
     add_library(wheelleg_debug_mode STATIC
         application/debug_mode/debug_mode.c
         application/debug_mode/friction_test.c
+        application/debug_mode/step_arc_demo.c
     )
     target_link_libraries(basic_framework wheelleg_debug_mode)
 endif()

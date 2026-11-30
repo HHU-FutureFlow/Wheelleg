@@ -4,6 +4,7 @@
 #include "FreeRTOS.h"
 #include "chassis.h"
 #include "power_control.h"
+#include "step_arc_demo.h"
 
 #define DEG_TO_RAD 0.01745329252f
 #define REAR_FEEDBACK_GAP_MS 20u
@@ -24,6 +25,7 @@
 #define EP_THIGHS_CAPTURE_PAYLOAD 0xD005u
 #define EP_CALF_POSE_PAYLOAD 0xD006u
 #define EP_CALF_POSE_FEEDFORWARD_PAYLOAD 0xD007u
+#define EP_STEP_ARC_DEMO_PAYLOAD 0xD008u
 #define EP_RIGHT_WHEEL_PULSE_TAG 0xB000u
 #define EP_CALF_PULSE_TAG 0xF000u
 #define EP_CALF_PULSE_RIGHT 0x0800u
@@ -91,6 +93,7 @@ typedef struct
     int16_t current_raw;
     uint32_t peer_frames;
     uint8_t joint_enabled;
+    uint8_t peer_enabled;
     uint8_t valid;
 } FrictionFeedback_s;
 
@@ -140,6 +143,8 @@ static float thighs_hold_integral_nm[2];
 static uint32_t thighs_hold_rear_frame[2], thighs_hold_rear_tick[2];
 static uint8_t prep_keep_hold;
 static uint32_t prep_peer_last_frame, prep_peer_last_tick;
+static uint32_t step_arc_start_tick;
+static uint32_t step_arc_rear_frame[2], step_arc_rear_tick[2];
 
 volatile uint32_t friction_ep_request_v2;
 volatile uint32_t friction_ep_request_v3;
@@ -222,6 +227,7 @@ static FrictionFeedback_s ReadFeedback(const FrictionMotor_s *motor)
         sample.peer_speed_rad_s = motor->peer->measure.velocity;
         sample.valid = JointOnline(motor->joint) && JointOnline(motor->peer);
         sample.joint_enabled = (motor->joint->motor_can_instace->rx_buff[0] >> 4) == DM_FEEDBACK_ENABLED;
+        sample.peer_enabled = (motor->peer->motor_can_instace->rx_buff[0] >> 4) == DM_FEEDBACK_ENABLED;
         if (motor->peer->motor_can_instace == rear_feedback[0].can)
             sample.peer_frames = rear_feedback[0].frames;
         else if (motor->peer->motor_can_instace == rear_feedback[1].can)
@@ -991,6 +997,82 @@ static void UpdateCalfPose(const FrictionFeedback_s legs[2], uint32_t tick)
     state = FRICTION_THIGHS_HOLD;
 }
 
+static void StopStepArcDemo(FrictionEnd_e reason)
+{
+    for (unsigned i = 0; i < FRICTION_ACTUATOR_COUNT; ++i)
+        StopMotor(&motors[i]);
+    step_arc_demo_dbg = (StepArcDemoDebug_s){0};
+    friction_dbg.wheel_request_raw = 0;
+    gate_reason = reason;
+    state = reason == FRICTION_END_FEEDBACK ? FRICTION_FAULT : FRICTION_ARMED;
+}
+
+static void UpdateStepArcDemo(const FrictionFeedback_s legs[2], uint32_t tick, uint8_t start)
+{
+    /* 演示独占本拍，沿用 C620 的零力门，禁止任何轮端试验混入。 */
+    StopMotor(&motors[FRICTION_LEFT_WHEEL]);
+    StopMotor(&motors[FRICTION_RIGHT_WHEEL]);
+    friction_dbg.wheel_request_raw = 0;
+    if (friction_dbg.leg_theta_valid_mask != 3u)
+    {
+        StopStepArcDemo(FRICTION_END_FEEDBACK);
+        return;
+    }
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        if (start || legs[side].peer_frames != step_arc_rear_frame[side])
+        {
+            step_arc_rear_frame[side] = legs[side].peer_frames;
+            step_arc_rear_tick[side] = tick;
+        }
+        if (!legs[side].joint_enabled || !legs[side].peer_enabled ||
+            tick - step_arc_rear_tick[side] >= pdMS_TO_TICKS(REAR_FEEDBACK_GAP_MS))
+        {
+            StopStepArcDemo(FRICTION_END_FEEDBACK);
+            return;
+        }
+    }
+    if (!start && tick - step_arc_start_tick >= pdMS_TO_TICKS(StepArcDemo_TimeoutMs()))
+    {
+        StopStepArcDemo(FRICTION_END_TIMEOUT);
+        return;
+    }
+
+    const float length[2] = {friction_dbg.leg_length_m[0], friction_dbg.leg_length_m[1]};
+    const float theta[2] = {friction_dbg.leg_theta_body_rad[0], friction_dbg.leg_theta_body_rad[1]};
+    const StepArcDemoResult_e result = StepArcDemo_Update(length, theta, start);
+    if (result != STEP_ARC_DEMO_RUNNING)
+    {
+        StopStepArcDemo(result == STEP_ARC_DEMO_DONE ? FRICTION_END_STEP_ARC_DONE : FRICTION_END_FEEDBACK);
+        return;
+    }
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        const FrictionMotor_s *front = &motors[front_actuator[side]];
+        DMMotorSetCtrlMode(front->joint, DM_CTRL_TORQUE);
+        DMMotorSetCtrlMode(front->peer, DM_CTRL_TORQUE);
+        DMMotorSetRef(front->joint, step_arc_demo_dbg.command_nm[side][0]);
+        DMMotorSetRef(front->peer, step_arc_demo_dbg.command_nm[side][1]);
+        DMMotorEnable(front->joint);
+        DMMotorEnable(front->peer);
+    }
+}
+
+static FrictionRequestResult_e StartStepArcDemo(const FrictionFeedback_s legs[2], uint32_t tick)
+{
+    if (friction_dbg.leg_theta_valid_mask != 3u)
+        return FRICTION_REQUEST_FEEDBACK;
+    StepArcDemo_Reset();
+    step_arc_start_tick = tick;
+    selected = FRICTION_ACTUATOR_COUNT;
+    active_torque_nm = 0.0f;
+    friction_dbg.command_nm = 0.0f;
+    gate_reason = FRICTION_END_NONE;
+    state = FRICTION_STEP_ARC_DEMO;
+    UpdateStepArcDemo(legs, tick, 1);
+    return state == FRICTION_STEP_ARC_DEMO ? FRICTION_REQUEST_ACCEPTED : FRICTION_REQUEST_FEEDBACK;
+}
+
 static void HandleFault(uint16_t payload, uint8_t new_request, uint8_t feedback_valid)
 {
     friction_dbg.reset_ready = feedback_valid;
@@ -1062,7 +1144,16 @@ static void UpdateOutput(FrictionFeedback_s *sample, const FrictionFeedback_s le
         else if (state == FRICTION_VIRTUAL_LENGTH || state == FRICTION_VIRTUAL_ALIGN ||
                  state == FRICTION_VIRTUAL_HOLD || state == FRICTION_CALF_POSE)
             EndVirtualZero(FRICTION_END_RELEASED);
+        else if (state == FRICTION_STEP_ARC_DEMO)
+            StopStepArcDemo(FRICTION_END_RELEASED);
         friction_dbg.request_result = FRICTION_REQUEST_RELEASED;
+        return;
+    }
+    if (state == FRICTION_STEP_ARC_DEMO)
+    {
+        if (new_request)
+            friction_dbg.request_result = FRICTION_REQUEST_BUSY;
+        UpdateStepArcDemo(legs, tick, 0);
         return;
     }
     if (state == FRICTION_CALF_POSE)
@@ -1128,6 +1219,8 @@ static void UpdateOutput(FrictionFeedback_s *sample, const FrictionFeedback_s le
     {
         if (state == FRICTION_ACTIVE)
             friction_dbg.request_result = FRICTION_REQUEST_BUSY;
+        else if (use_v3 && payload == EP_STEP_ARC_DEMO_PAYLOAD)
+            friction_dbg.request_result = state == FRICTION_ARMED ? StartStepArcDemo(legs, tick) : FRICTION_REQUEST_BUSY;
         else if (use_v3 && (payload & 0xF000u) == EP_RIGHT_WHEEL_PULSE_TAG)
         {
             const int code = (int)(payload & EP_TORQUE_MASK) - ((payload & EP_TORQUE_SIGN) ? 4096 : 0);
@@ -1231,13 +1324,12 @@ static void ObserveLegAngles(const FrictionFeedback_s legs[2])
     uint8_t theta_valid = 0;
     if (left.valid)
     {
-        l_leg_Resolve leg;
         l_Alpha_beta_calculate(-left.position_rad, -left.peer_position_rad,
-                               -left.speed_rad_s, -left.peer_speed_rad_s, &leg);
-        friction_dbg.thigh_alpha_rad[0] = leg.l_alpha;
-        friction_dbg.leg_beta_rad[0] = leg.l_beta;
-        const float theta = l_leg_theta_calculate(&leg, 0, 1);
-        const float length = l_leg_theta_calculate(&leg, 1, 0);
+                               -left.speed_rad_s, -left.peer_speed_rad_s, &l_leg);
+        friction_dbg.thigh_alpha_rad[0] = l_leg.l_alpha;
+        friction_dbg.leg_beta_rad[0] = l_leg.l_beta;
+        const float theta = l_leg_theta_calculate(&l_leg, 0, 1);
+        const float length = l_leg_theta_calculate(&l_leg, 1, 0);
         if (isfinite(theta) && isfinite(length))
         {
             friction_dbg.leg_theta_body_rad[0] = theta;
@@ -1247,13 +1339,12 @@ static void ObserveLegAngles(const FrictionFeedback_s legs[2])
     }
     if (right.valid)
     {
-        r_leg_Resolve leg;
         r_Alpha_beta_calculate(right.position_rad, right.peer_position_rad,
-                               right.speed_rad_s, right.peer_speed_rad_s, &leg);
-        friction_dbg.thigh_alpha_rad[1] = leg.r_alpha;
-        friction_dbg.leg_beta_rad[1] = leg.r_beta;
-        const float theta = r_leg_theta_calculate(&leg, 0, 1);
-        const float length = r_leg_theta_calculate(&leg, 1, 0);
+                               right.speed_rad_s, right.peer_speed_rad_s, &r_leg);
+        friction_dbg.thigh_alpha_rad[1] = r_leg.r_alpha;
+        friction_dbg.leg_beta_rad[1] = r_leg.r_beta;
+        const float theta = r_leg_theta_calculate(&r_leg, 0, 1);
+        const float length = r_leg_theta_calculate(&r_leg, 1, 0);
         if (isfinite(theta) && isfinite(length))
         {
             friction_dbg.leg_theta_body_rad[1] = theta;

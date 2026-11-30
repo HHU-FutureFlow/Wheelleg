@@ -120,6 +120,7 @@ bsp/flash/bsp_flash.c \
 bsp/bsp_tools.c \
 modules/algorithm/controller.c \
 modules/algorithm/kalman_filter.c \
+modules/algorithm/leso.c \
 modules/algorithm/QuaternionEKF.c \
 modules/algorithm/crc8.c \
 modules/algorithm/crc16.c \
@@ -161,6 +162,7 @@ application/chassis/chassis_step_leg.c \
 application/chassis/chassis_recovery.c \
 application/chassis/chassis_park.c \
 application/chassis/LQR.c \
+application/chassis/leso_tables.c \
 application/chassis/grf_observer.c \
 application/chassis/step_collision.c \
 application/chassis/VMC.c \

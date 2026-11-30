@@ -178,7 +178,7 @@ static void RemoteControlSet(const RC_ctrl_t *input)
 {
     /* ---- 轮腿行驶参数 ---- */
 #define RC_STICK_DEADBAND 20.0f  /* 摇杆死区,±660归一化计数 */
-#define WHEELLEG_VX_MAX   1.0f   /* 满杆前进速度 m/s,首次实车勿超1.5 */
+#define WHEELLEG_VX_MAX   1.5f   /* 满杆前后速度幅值 m/s，2026-11-25 按要求 1.0→1.5，待实车验证 */
 #define WHEELLEG_WZ_MAX   2.0f   /* 满杆转向角速度 rad/s,wz>0=左转=LQR yaw正方向 */
 #define RC_CMD_LPF_ALPHA  0.15f  /* 指令一阶低通系数(200Hz,τ≈25ms) */
 

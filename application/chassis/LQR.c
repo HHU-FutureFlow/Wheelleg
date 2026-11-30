@@ -1,5 +1,9 @@
 #include "LQR.h"
 #include "grf_observer.h"
+#include "leso.h"
+#include "leso_tables.h"
+#include "chassis_recovery.h"
+#include "chassis.h"
 #include "general_def.h"
 #include "motor_def.h"
 #include <math.h>
@@ -88,6 +92,30 @@ volatile float air_kp_theta = 30.0f; /* N·m/rad */
 volatile float air_kd_theta = 2.0f;  /* N·m·s/rad */
 volatile float air_tp_max = 8.0f;    /* N·m */
 
+/* ===== LESO 14 维扩张观测器（2026-11-25 接入）=====
+ * 离线设计 lqr_v2/leso14_calc.py: 读 run_all.py 6 腿长模型 → 扩 4 维扰动
+ * (d_lTw/d_rTw/d_lTp/d_rTp) → place (状态极点 0.4×eig(Ad), 扰动极点 0.985)。
+ * 生成脚本同时输出离线仿真报告。
+ * 补偿仅输出端 u = u_LQR − d̂; LQR 量测不动; u_real 喂上一拍实际输出。
+ * 护栏: enable=0 只观测不补偿; 非 wheel_block_mask==0 时账目作废重置。 */
+volatile float leso_enable = 1.0f;   /* 补偿生效(2026-11-26 观测验收通过后开启)*/
+volatile float leso_d_max = 6.0f;    /* d̂ 限幅 N·m */
+volatile float leso_comp_gain = 0.6f; /* 补偿增益 0~1: 0.3 试探方向, 稳定后逐步加大 */
+
+/* ep 验证镜像: 4 路 d̂ 与关键残差 */
+volatile float leso_dhat_l_tw, leso_dhat_r_tw, leso_dhat_l_tp, leso_dhat_r_tp;
+volatile float leso_e_s, leso_e_lth, leso_e_rth, leso_e_phi;
+
+static leso_t leso_state;
+
+/* 表指针: 下标与 lqr_k_band 同带同切 */
+static const float (*const leso_ae_sets[6])[14] = {
+    leso_Ae_l015, leso_Ae_l020, leso_Ae_l025, leso_Ae_l030, leso_Ae_l035, leso_Ae_l040};
+static const float (*const leso_be_sets[6])[4] = {
+    leso_Be_l015, leso_Be_l020, leso_Be_l025, leso_Be_l030, leso_Be_l035, leso_Be_l040};
+static const float (*const leso_l_sets[6])[10] = {
+    leso_L_l015, leso_L_l020, leso_L_l025, leso_L_l030, leso_L_l035, leso_L_l040};
+
 float LQR_PositionError(float error, float deadband)
 {
     if (fabsf(error) <= deadband)
@@ -161,8 +189,45 @@ void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *
         }
     }
 
-    control_datas->l_Tw = -u[0];
-    control_datas->r_Tw = -u[1];
-    control_datas->l_Tp = -u[2];
-    control_datas->r_Tp = -u[3];
+    /* ===== LESO 14 维: 仅"LQR 完整接管"时更新+补偿 =====
+     * 基准 = prone_rec_state==PRS_DONE(常规控制): 起立 S0~S5/QUICK/FLIP 期间
+     * 输出被状态机覆盖/钳位/斜坡, u_real 与实际作用不符, 账作废;
+     * park 收腿只改腿长目标(LQR 仍完整接管)、jump 离地由 GRF mask 切 air
+     * 作废账目+落地重置, 两者均不需 gate。 */
+    if (wheel_block_mask == 0 && prone_rec_state == PRS_DONE)
+    {
+        const float y[LESO_N] = {
+            observe->s, observe->ds, observe->yaw, observe->dyaw,
+            observe->l_theta, observe->l_dtheta,
+            observe->r_theta, observe->r_dtheta,
+            observe->phi, observe->dphi};
+        const float u_real[LESO_M] = {
+            chassis_dbg.Tw_cmd[0], chassis_dbg.Tw_cmd[1],       /* 轮实际指令(含摩擦前馈) */
+            -(chassis_dbg.joint_T_cmd[2] + chassis_dbg.joint_T_cmd[3]), /* 左侧 VMC 输出镜像取负，取反还原模型摆矩 */
+            chassis_dbg.joint_T_cmd[0] + chassis_dbg.joint_T_cmd[1]};  /* 右髋等效 Tp */
+        leso_update(&leso_state, y, u_real, leso_ae_sets[lqr_k_band],
+                    leso_be_sets[lqr_k_band], leso_l_sets[lqr_k_band], leso_d_max);
+        leso_dhat_l_tw = leso_state.xe[10];
+        leso_dhat_r_tw = leso_state.xe[11];
+        leso_dhat_l_tp = leso_state.xe[12];
+        leso_dhat_r_tp = leso_state.xe[13];
+        leso_e_s   = y[0] - leso_state.xe[0];
+        leso_e_lth = y[4] - leso_state.xe[4];
+        leso_e_rth = y[6] - leso_state.xe[6];
+        leso_e_phi = y[8] - leso_state.xe[8];
+    }
+    else
+    {
+        leso_state.inited = 0u;
+    }
+    const float les_gain = (wheel_block_mask == 0 && prone_rec_state == PRS_DONE &&
+                            leso_state.inited) ? leso_enable : 0.0f;
+    const float les_d[4] = {leso_state.xe[10], leso_state.xe[11],
+                            leso_state.xe[12], leso_state.xe[13]};
+
+    control_datas->l_Tw = -u[0] - les_d[0] * les_gain * leso_comp_gain;
+    control_datas->r_Tw = -u[1] - les_d[1] * les_gain * leso_comp_gain;
+    control_datas->l_Tp = -u[2] - les_d[2] * les_gain * leso_comp_gain;
+    control_datas->r_Tp = -u[3] - les_d[3] * les_gain * leso_comp_gain;
+
 }

@@ -61,7 +61,7 @@ static Chassis_Ctrl_Cmd_s chassis_cmd_recv;
  * 低频晃动→roll_kp 降到 250。 */
 volatile float leg_kp_pos = 1600.0f;    /* N/m, 腿长位置刚度 */
 volatile float leg_kv_vel = 200.0f;     /* N/(m/s), 腿长轴向阻尼 */
-volatile float leg_theta_offset_rad = 0.0f; /* rad, 负值使两轮目标后摆 */
+volatile float leg_theta_offset_rad = -0.07f; /* rad, 负值使两轮目标后摆 */
 volatile float roll_kp    = 400.0f;     /* N/rad, roll 补偿刚度 */
 volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
 
@@ -284,6 +284,7 @@ static void ChassisLevelLegs(uint8_t active, four_control_data *control)
 static uint32_t last_step_request;
 static uint32_t step_window_start_ms;
 static uint8_t  step_window_active;
+static uint8_t  step_arc_selected; /* 首侧命中时锁存，左右腿使用同一动作类型 */
 #if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_POSITION_HOLD
 static float position_integral;
 #endif
@@ -821,10 +822,12 @@ void ChassisTask()
     /* 窗口只限制新触发。已开始的动作独立收尾，急停和恢复状态优先。 */
     if (prone_rec_state == PRS_DONE)
     {
+        if (new_hits && !StepLegMotion_ActiveMask())
+            step_arc_selected = (chassis_cmd_recv.leg_length_target == 0.35f);
         step_plan_l = StepLegMotion_Update(&step_leg_motion[0], new_hits & GRF_AIR_LEFT,
-                                          l_theta_body, ten_balance_observe.l_leg_length);
+                                          l_theta_body, ten_balance_observe.l_leg_length, step_arc_selected);
         step_plan_r = StepLegMotion_Update(&step_leg_motion[1], new_hits & GRF_AIR_RIGHT,
-                                          r_theta_body, ten_balance_observe.r_leg_length);
+                                          r_theta_body, ten_balance_observe.r_leg_length, step_arc_selected);
     }
     else
     {
@@ -977,7 +980,8 @@ void ChassisTask()
             step_ref_mask |= GRF_AIR_LEFT;
             step_targets.l_leg_length_target = step_leg_motion[0].length_target;
             step_targets.l_theta_target = step_leg_motion[0].theta_body_target - pitch_rad;
-            step_targets.l_dtheta_target = -chassis_IMU_data->Gyro[0];
+            step_targets.l_dtheta_target = (step_arc_selected ? step_plan_l.theta_speed : 0.0f)
+                                         - chassis_IMU_data->Gyro[0];
             plan_l = step_plan_l;
         }
         if ((step_leg_mask & GRF_AIR_RIGHT) && step_leg_motion[1].length_target > 0.0f)
@@ -985,7 +989,8 @@ void ChassisTask()
             step_ref_mask |= GRF_AIR_RIGHT;
             step_targets.r_leg_length_target = step_leg_motion[1].length_target;
             step_targets.r_theta_target = step_leg_motion[1].theta_body_target - pitch_rad;
-            step_targets.r_dtheta_target = -chassis_IMU_data->Gyro[0];
+            step_targets.r_dtheta_target = (step_arc_selected ? step_plan_r.theta_speed : 0.0f)
+                                         - chassis_IMU_data->Gyro[0];
             plan_r = step_plan_r;
         }
         control_targets = &step_targets;
@@ -1052,8 +1057,12 @@ void ChassisTask()
     const float normal_kv = use_held_velocity ? JUMP_LEG_KV_VEL : leg_kv_vel;
     const float l_length_error = control_targets->l_leg_length_target - ten_balance_observe.l_leg_length;
     const float r_length_error = control_targets->r_leg_length_target - ten_balance_observe.r_leg_length;
-    float l_pid_out = leg_kp_pos * l_length_error - normal_kv * l_dot;
-    float r_pid_out = leg_kp_pos * r_length_error - normal_kv * r_dot;
+    const float l_length_speed_ref = step_arc_selected && (step_ref_mask & GRF_AIR_LEFT)
+                                   ? step_plan_l.length_step / CHASSIS_TICK_S : 0.0f;
+    const float r_length_speed_ref = step_arc_selected && (step_ref_mask & GRF_AIR_RIGHT)
+                                   ? step_plan_r.length_step / CHASSIS_TICK_S : 0.0f;
+    float l_pid_out = leg_kp_pos * l_length_error + normal_kv * (l_length_speed_ref - l_dot);
+    float r_pid_out = leg_kp_pos * r_length_error + normal_kv * (r_length_speed_ref - r_dot);
     /* 腿长误差门限幅(南航金城 stand_PID MaxOut 思路,防恢复段目标跳变弹车):
      * |目标-实测| 超 rec_push_band 期间 PID 分量钳 ±rec_push_max,
      * 误差进带(正常平衡/行驶,误差毫米级)恢复全量 ±LEG_PID_OUT_MAX。 */
