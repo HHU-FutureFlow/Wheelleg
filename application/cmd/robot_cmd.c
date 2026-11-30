@@ -169,7 +169,7 @@ static float wz_cmd_lpf;
  *          vx  = 前后速度指令 ds_cmd,单位 m/s,前进为正
  *          vy  = 未使用,恒0
  *          wz  = 转向角速度指令,单位 rad/s,左转为正
- *          chassis_mode = CHASSIS_WHEELLEG_DRIVE(行驶) / CHASSIS_ZERO_FORCE(急停)
+ *          chassis_mode = CHASSIS_WHEELLEG_DRIVE(行驶)，SW0 停放单独下发
  *
  *        注意:本层只产生"操作手意图"(死区+缩放+低通),
  *        s_target/yaw_target 的锚定与积分在 chassis.c 目标生成层完成。
@@ -178,7 +178,7 @@ static void RemoteControlSet(const RC_ctrl_t *input)
 {
     /* ---- 轮腿行驶参数 ---- */
 #define RC_STICK_DEADBAND 20.0f  /* 摇杆死区,±660归一化计数 */
-#define WHEELLEG_VX_MAX   1.0f   /* 满杆前进速度 m/s,首次实车勿超1.5 */
+#define WHEELLEG_VX_MAX   1.5f   /* 满杆前后速度幅值 m/s，2026-11-25 按要求 1.0→1.5，待实车验证 */
 #define WHEELLEG_WZ_MAX   2.0f   /* 满杆转向角速度 rad/s,wz>0=左转=LQR yaw正方向 */
 #define RC_CMD_LPF_ALPHA  0.15f  /* 指令一阶低通系数(200Hz,τ≈25ms) */
 
@@ -226,7 +226,7 @@ static uint8_t RemoteControlRead(RC_ctrl_t *input)
     return online;
 }
 
-static void EmergencyHandler(const RC_ctrl_t *input, uint8_t online)
+static void RemoteStopSwitch(const RC_ctrl_t *input, uint8_t online)
 {
     if (!online)
         return;
@@ -235,7 +235,7 @@ static void EmergencyHandler(const RC_ctrl_t *input, uint8_t online)
         rc_stopped = 1u;
     else if (switch_is_up(input->rc.switch_right) && rc_stopped)
     {
-        /* 用同一物理开关的下→上明确解除，单纯重连在上位不清键鼠急停。 */
+        /* 已锁存过下挡才允许用 SW0 上挡解除键鼠急停。 */
         rc_stopped = 0u;
         mouse_key_stopped = 0u;
     }
@@ -402,6 +402,7 @@ static void MouseKeySet(MouseKeyInput input, uint8_t selected)
 static void ChassisControlSet(void)
 {
     chassis_cmd_send.jump_command = CHASSIS_JUMP_CANCEL;
+    chassis_cmd_send.park_command = CHASSIS_PARK_RUN;
     chassis_cmd_send.vx = 0.0f;
     chassis_cmd_send.vy = 0.0f;
     chassis_cmd_send.wz = 0.0f;
@@ -418,7 +419,7 @@ static void ChassisControlSet(void)
 #if WHEELLEG_REMOTE_HAS_RC
     RC_ctrl_t rc_input = {0};
     const uint8_t rc_online = RemoteControlRead(&rc_input);
-    EmergencyHandler(&rc_input, rc_online);
+    RemoteStopSwitch(&rc_input, rc_online);
     RemoteChassisSet(&rc_input, rc_online);
 #elif WHEELLEG_REMOTE_HAS_VT02
     const uint8_t rc_online = 0u;
@@ -439,7 +440,15 @@ static void ChassisControlSet(void)
     MouseKeySet(mouse_key, !rc_online);
 #endif
 
+#if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_SBUS
+    /* SW0 下挡及其掉线锁存独立于行驶模式，只有在线上拨才释放。 */
+    if (rc_stopped)
+        chassis_cmd_send.park_command = rc_online ? CHASSIS_PARK_REQUEST
+                                                   : CHASSIS_PARK_LINK_LOST;
+    if (mouse_key_stopped)
+#else
     if (rc_stopped || mouse_key_stopped)
+#endif
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
 #endif
 }

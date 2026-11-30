@@ -41,6 +41,16 @@ V3 低 16 位 `0xD006` / `0xD007` 自动摆位，分别对应关闭 / 开启大�
 
 双侧大腿保持时，小腿测定请求的低 16 位为 `0xF000 | (right ? 0x0800 : 0) | (torque_code & 0x07FF)`，低 11 位补码每码 8 mN·m。每笔持续 600 ms，板端每 5 ms 保留小腿角、速度、反馈力矩和同侧大腿电机角。正常完成后被测小腿回零，双侧大腿继续保持。用 `friction_calf_trace.id` 和 `count` 核对本笔，数组读取 `friction_calf_trace.samples[0:121]`。
 
+## 登阶弧线悬空演示
+
+使用上面的 `-BenchDebug` 构建。架稳车身，让两轮离地并确认腿的运动范围无障碍。在零力待试 `friction_dbg.state=2` 时，用 EP 向 `friction_ep_request_v3` 写 `(id << 16) | 0xD008`，例如当前序号为 0 时写 `0x0001D008`。使用更新的序号才能再启动。
+
+进入 `state=12` 后，以实际起点双腿同时走普通版高档的髋系曲线。默认后撤抬升 0.40 s，在髋平停留 0.20 s，再斜向回收 0.65 s。通过 EP 分别写 `step_arc_lift_ticks`、`step_arc_return_ticks` 可调两段时间（`u32`，1 拍 = 1 ms）；新值在下次演示启动时锁存。控制共用腿长和摆角速度反馈、VMC 与关节摩擦前馈。对照实车工况时，记录演示起点的实际腿长与摆角。该动作每拍使两轮零输出，其他力矩请求在动作期间被拒绝。
+
+双腿实测到位后撤力，`gate_reason=13`，默认到位腿长为 0.100–0.141 m。每次超时时间为锁存轨迹总时长加 0.80 s，默认 2.05 s。超时撤力时 `gate_reason=8`。反馈故障时锁存，在恢复后用 `0xE000` 清除。随时可用新序号发 `0xD004` 撤力，例如 `0x0002D004`。撤力后腿会受重力下落。
+
+用 `step_leg_motion[0/1]` 读弧线计步和目标，用 `friction_dbg.leg_length_m[0/1]` 与 `leg_theta_body_rad[0/1]` 读实测。用 `step_arc_demo_dbg.command_nm` 和 `reference_speed_rad_s` 读四关节参考，顺序为左前、左后、右前、右后。
+
 ## 轮端力矩与滑行
 
 右轮可在零力待试状态直接测定。V3 低 16 位为 `0xB000 | (torque_mnm & 0x0FFF)`，低 12 位为每码 1 mN·m 的有符号补码。每笔先出力 600 ms，再以零指令记录 400 ms 滑行。兼用 `friction_calf_trace` 保存 201 点，读取区间为 `samples[0:201]`。`position_rad`、`speed_rad_s` 为轮端值，`torque_nm` 由 C620 反馈电流换算。
@@ -58,7 +68,7 @@ V3 低 16 位 `0xD006` / `0xD007` 自动摆位，分别对应关闭 / 开启大�
 | 观测字段 | 用途 |
 | --- | --- |
 | `request_id` / `request_result` | 最后消费的序号。结果为 0 无、1 被安全门拒绝、2 接受、3 非法请求、4 忙、5 反馈无效、6 已复位、7 复位条件未满足、8 单侧预定位或到位保持、9 主动撤力 |
-| `state` / `gate_reason` / `reset_ready` | 0 零力阻断、2 零力待试、3 正在测定、4 故障锁存、5 大腿预定位、6 虚拟腿角归零、7 虚拟腿角保持、8 调整腿长、9 单侧大腿保持、10 双侧大腿保持、11 小腿测定摆位，可复位时置 `reset_ready = 1`。原因见 [FrictionEnd_e](friction_test.h) |
+| `state` / `gate_reason` / `reset_ready` | 0 零力阻断、2 零力待试、3 正在测定、4 故障锁存、5 大腿预定位、6 虚拟腿角归零、7 虚拟腿角保持、8 调整腿长、9 单侧大腿保持、10 双侧大腿保持、11 小腿测定摆位、12 登阶弧线演示，可复位时置 `reset_ready = 1`。原因见 [FrictionEnd_e](friction_test.h) |
 | `actuator` / `trial_id` | 0 左大腿、1 左小腿、2 左轮、3 右大腿、4 右小腿、5 右轮、6 未选。试验编号等于该次请求序号 |
 | `command_nm` / `position_rad` / `speed_rad_s` | 本拍力矩参考、位置、速度。关节采用电机原始方向，轮端以前进为正 |
 | `feedback_valid` / `feedback_torque_nm` / `wheel_current_raw` | 反馈有效标记、DM 力矩反馈或按电流码估算的轮端力矩、C620 电流原始码 |

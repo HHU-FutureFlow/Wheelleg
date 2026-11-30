@@ -14,6 +14,11 @@
 #define PRS_QUICK    6   /* 折叠位形反向快转(低位直接切 LQR) */
 #define PRS_FLIP     7   /* 翻身(仰翻前置) */
 
+/* S0 直立分流条件，停放收腿也要求轮位和机身保持在同一范围。 */
+#define REC_UPRIGHT_THETA_RAD 0.6f
+#define REC_UPRIGHT_PITCH_RAD 0.5f
+#define REC_UPRIGHT_ROLL_RAD  0.6f
+
 /* ===== 可调参数（ep 在线整定, 符号名不得改动） =====
  * 此处仅 extern 主流程(chassis.c)需要读写的子集;
  * 全部 rec 前缀与 prot 前缀参数的定义与注释见 chassis_recovery.c。
@@ -26,7 +31,7 @@ extern volatile uint8_t prone_rec_state; /* 状态机当前段 0~7 */
 /* 状态机产出/共享量（输出覆盖/台阶开窗/跳跃门控读取） */
 extern volatile float rec2_ramp;         /* 态4 LQR 输出斜坡乘子 0~1 */
 extern volatile float cur_l, cur_r;      /* 当前摆角目标(连续角, 覆盖段 PD 用) */
-extern volatile float rec_tht_l, rec_tht_r; /* 态4 锚定/态5 收零的世界系 θ 目标 */
+extern volatile float rec_tht_l, rec_tht_r; /* 态4/5 世界系基础腿角目标（0 rad） */
 extern volatile uint8_t lift_top;        /* 态5 起立双腿到顶标志 */
 extern volatile uint8_t lift_anchor;     /* 态5 起立斜坡锚定标志 */
 extern volatile uint8_t rec6_anchor;     /* 通用进入沿标志 */
@@ -36,6 +41,8 @@ extern volatile uint8_t prot_enable;     /* T3 监控使能 */
 /* 主流程引用的恢复参数 */
 extern volatile float rec_l_rise;        /* 站立/行驶腿长 m(唯一真源, 偏航模型系数联动) */
 extern volatile float rec_l_low;         /* 蹲姿交接/收腿下限 m */
+extern volatile float rec_lift_rate;     /* 起立和停放复用，默认 0.0002 m/拍 */
+extern volatile uint16_t rec_hold_ticks; /* 实测到位连续驻留，默认 500 拍 */
 extern volatile float rec_pd_kp;         /* 摆角 PD 态1~4 增益组 */
 extern volatile float rec_pd_kd;
 extern volatile float rec_pd_tp_max;     /* N·m */
@@ -61,6 +68,9 @@ void Recovery_NotifyZeroForceEnter(void);
 
 /* 零力急停恢复沿: 被中断的恢复段(S1~S4/S6)回 S0 重新判定（原零力恢复沿内状态机操作） */
 void Recovery_NotifyZeroForceExit(void);
+
+/* 停放期间车身可能靠地，恢复前用当前位形重新选择起立路径。 */
+void Recovery_RestartDetect(void);
 
 /* 台阶双侧 READY 接管的恢复侧动作: 蹲姿目标写入 + 起立锚置位 + GRF 离地锁存清除。
  * 返回 1 = 接管发生（主流程据此清 step_window 并复位台阶动作） */

@@ -21,6 +21,8 @@
 #include "chassis_utils.h"
 #include "chassis_step_leg.h"
 #include "chassis_recovery.h"
+#include "chassis_park.h"
+#include "daemon.h"
 #include "stm32f4xx_hal.h"
 #include <math.h>
 
@@ -59,6 +61,7 @@ static Chassis_Ctrl_Cmd_s chassis_cmd_recv;
  * 低频晃动→roll_kp 降到 250。 */
 volatile float leg_kp_pos = 1600.0f;    /* N/m, 腿长位置刚度 */
 volatile float leg_kv_vel = 200.0f;     /* N/(m/s), 腿长轴向阻尼 */
+volatile float leg_theta_offset_rad = -0.07f; /* rad, 负值使两轮目标后摆 */
 volatile float roll_kp    = 400.0f;     /* N/rad, roll 补偿刚度 */
 volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
 
@@ -281,10 +284,13 @@ static void ChassisLevelLegs(uint8_t active, four_control_data *control)
 static uint32_t last_step_request;
 static uint32_t step_window_start_ms;
 static uint8_t  step_window_active;
+static uint8_t  step_arc_selected; /* 首侧命中时锁存，左右腿使用同一动作类型 */
 #if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_POSITION_HOLD
 static float position_integral;
 #endif
 static uint8_t zero_force_last = 0;
+static uint8_t zero_confirm_last;
+static uint8_t park_flip_confirm;
 static uint8_t last_wheel_block_mask = 0; /* 两侧恢复轮控前重锚里程参考 */
 static uint8_t drive_last = 0; /* 行驶模式锁存,零力恢复时置0强制重新锚定 */
 static uint8_t standing_last = 0; /* 站立测试模式锁存,进入沿锚定 yaw */
@@ -296,12 +302,14 @@ static float calib_acc = 0.0f;     /* 快采窗口累加值 */
 static float yaw_ctrl = 0.0f;      /* 去零偏后的 yaw(rad),喂给 LQR */
 static float yaw_raw_prev = 0.0f;  /* 上一拍 raw yaw(rad),做增量 */
 
-/* ===== 零力急停沿处理 =====
- * 进入沿: 停电机 + 清各模块锁存/锚定; 恢复沿: 使能电机 + 清模式锁存。
- * 返回 1 = 当前拍处于零力(调用方任务早退, 调试量已清零)。 */
-static uint8_t ChassisZeroForceEdge(void)
+/* ===== 六电机零力输出门 =====
+ * 急停及停放结束共用停机与恢复。翻身确认独立判沿，避免收腿时翻倒自动武装。
+ * 返回 1 时调用方在 LQR 之前早退。 */
+static uint8_t ChassisZeroForceEdge(uint8_t zero_force, uint8_t confirm_recovery)
 {
-    uint8_t zero_force = (chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE);
+    if (confirm_recovery && !zero_confirm_last)
+        Recovery_NotifyZeroForceEnter();
+    zero_confirm_last = confirm_recovery;
     if (zero_force != zero_force_last)
     {
         if (zero_force)
@@ -312,6 +320,13 @@ static uint8_t ChassisZeroForceEdge(void)
             DMMotorStop(l_behind_8009_motor);
             DJIMotorStop(l_wheel_motor);
             DJIMotorStop(r_wheel_motor);
+            /* 使能前的第一帧也要从零开始，避免电机任务读取撤力前的参考。 */
+            DMMotorSetRef(r_front_8009_motor, 0.0f);
+            DMMotorSetRef(r_behind_8009_motor, 0.0f);
+            DMMotorSetRef(l_front_8009_motor, 0.0f);
+            DMMotorSetRef(l_behind_8009_motor, 0.0f);
+            DJIMotorSetRef(l_wheel_motor, 0.0f);
+            DJIMotorSetRef(r_wheel_motor, 0.0f);
             GRF_ResetAirDwell(); /* 急停早退，前后样本不能拼成一次连续驻留 */
             step_window_active = 0;
             StepCollision_Reset();
@@ -324,7 +339,6 @@ static uint8_t ChassisZeroForceEdge(void)
 #endif
             last_wheel_block_mask = 0;
             gyro_z_calib_stage = 0; /* 零力进入沿:重启快采窗口 */
-            Recovery_NotifyZeroForceEnter();
         }
         else
         {
@@ -392,6 +406,22 @@ static uint8_t ChassisZeroForceEdge(void)
     return 0;
 }
 
+static uint8_t ChassisParkFeedbackReady(void)
+{
+    const DMMotorInstance *const joints[] = {
+        r_front_8009_motor, r_behind_8009_motor, l_front_8009_motor, l_behind_8009_motor,
+    };
+    for (unsigned i = 0; i < sizeof(joints) / sizeof(joints[0]); ++i)
+        if (!joints[i]->measure.init_flag || !DaemonIsOnline(joints[i]->motor_daemon))
+            return 0;
+
+    return l_wheel_motor->feed_cnt && r_wheel_motor->feed_cnt &&
+           DaemonIsOnline(l_wheel_motor->daemon) && DaemonIsOnline(r_wheel_motor->daemon) &&
+           isfinite(chassis_IMU_data->Pitch) && isfinite(chassis_IMU_data->Roll) &&
+           isfinite(chassis_IMU_data->Yaw) && isfinite(chassis_IMU_data->Gyro[0]) &&
+           isfinite(chassis_IMU_data->Gyro[1]) && isfinite(chassis_IMU_data->Gyro[2]);
+}
+
 /* ===== 挡位斜坡 + 遥控目标生成 =====
  * 挡位: cmd 腿长目标斜坡跟踪(轮离地暂停换挡);
  * yaw: 观测为 IMU 世界航向(零偏已扣,见文件头部说明);
@@ -425,8 +455,8 @@ static void ChassisCommandTargets(uint8_t protected_air_at_start,
      *                               wz 积分为 yaw_target,松杆冻结→航向锁定。
      * 锁定(CHASSIS_NO_FOLLOW等): 进入瞬间冻结当前 s/yaw 为目标 → 原地定住。
      * 上电首拍锁定即冻结,此时 s≈0,yaw≈0,与站立调试的硬编码基线等价。
-     * 恢复流程态1~4/态6: 本块目标随后被状态机覆盖(模式锁存照常更新); 态5 起本块
-     * 接管(θ 收零/重锚完成前状态机仍短暂写)。腿长目标全程由状态机置位。 */
+     * 恢复流程态1~4/态6: 状态机按阶段设置目标(模式锁存照常更新); 态5 起本块
+     * 生成行驶和锁定目标，状态机管理腿长和基础摆角并在起立回正后重锚。 */
     uint8_t drive = (chassis_cmd_recv.chassis_mode == CHASSIS_WHEELLEG_DRIVE);
     float turn_speed = 0.0f;
     if (chassis_cmd_recv.chassis_mode == CHASSIS_STANDING_TEST)
@@ -640,11 +670,42 @@ void ChassisTask()
     /* ===== 接收 cmd 层指令 + 零力急停路径 =====
      * 边沿触发: Stop/Enable 只置标志,电机输出任务持续按标志发零/正常帧。 */
     SubGetMessage(chassis_cmd_sub, (void *)&chassis_cmd_recv);
-    /* 急停、自起期间的请求也要消费，禁止恢复正常后重放旧下拨。 */
+    /* 停放、自起期间的触阶请求也要消费，禁止恢复正常后重放旧下拨。 */
     const uint8_t new_step_request =
         chassis_cmd_recv.step_window_request != last_step_request;
     last_step_request = chassis_cmd_recv.step_window_request;
-    if (ChassisZeroForceEdge())
+    const chassis_park_cmd_e park_command = (chassis_park_cmd_e)chassis_cmd_recv.park_command;
+    const uint8_t hard_stop = chassis_cmd_recv.chassis_mode == CHASSIS_ZERO_FORCE;
+    const uint8_t was_retracting = chassis_park_state == CHASSIS_PARK_RETRACTING;
+    if (park_command == CHASSIS_PARK_LINK_LOST)
+        ChassisPark_Stop(CHASSIS_PARK_RESULT_LINK_LOST);
+    else if (hard_stop && was_retracting)
+        ChassisPark_Stop(CHASSIS_PARK_RESULT_INTERRUPTED);
+    else if (!hard_stop && park_command == CHASSIS_PARK_REQUEST &&
+             chassis_park_state == CHASSIS_PARK_IDLE && prone_rec_state == PRS_FLIP)
+    {
+        /* 翻倒后重新拨 SW0 仍是翻身确认；收腿中途翻倒需另一次拨档。 */
+        park_flip_confirm = 1;
+        ChassisPark_Stop(CHASSIS_PARK_RESULT_BYPASS);
+    }
+    else if (!hard_stop && park_command == CHASSIS_PARK_RUN &&
+             chassis_park_state == CHASSIS_PARK_STOPPED && ChassisParkFeedbackReady())
+    {
+        ChassisPark_Resume();
+        if (!park_flip_confirm)
+        {
+            Recovery_RestartDetect();
+            GRF_ClearAirState();
+            l_legvel = r_legvel = (LegVelState_s){0};
+#if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_LEG_VEL_HOLD
+            l_held_legvel = r_held_legvel = (LegVelState_s){0};
+#endif
+        }
+        park_flip_confirm = 0;
+    }
+
+    if (ChassisZeroForceEdge(hard_stop || chassis_park_state == CHASSIS_PARK_STOPPED,
+                            hard_stop || park_flip_confirm))
         return;
 
     /* 恢复状态机共享计划量(文件级, 见文件头部): 每拍清零后各段写入 */
@@ -710,7 +771,8 @@ void ChassisTask()
      * 台阶开窗判定与轮输出合成共用。 */
     uint8_t drive = 0;
     float turn_speed = 0.0f;
-    ChassisCommandTargets(protected_air_at_start, &drive, &turn_speed);
+    if (!was_retracting)
+        ChassisCommandTargets(protected_air_at_start, &drive, &turn_speed);
 
     /* ===== 统一恢复状态机（S0 判定/态7 翻身/态1~5 恢复流程/T3 监控, 实现见 chassis_recovery.c）=====
      * 覆盖上面所有目标生成; 返回 1 = 本拍状态段切换(供下方清恢复段遗留前馈)。
@@ -721,9 +783,9 @@ void ChassisTask()
 
     /* ===== 态1~5: 统一恢复流程与 T3 监控均已移入 chassis_recovery.c ===== */
 
-    /* S5 还包含起立收尾，等升腿、重锚和摆角收零完成后才接收开窗请求。 */
+    /* S5 还包含起立收尾，升腿与重锚完成、两侧基础摆角为零后才接收开窗请求。 */
     const uint8_t step_window_allowed =
-        prone_rec_state == PRS_DONE && lift_top && rec6_anchor &&
+        !was_retracting && prone_rec_state == PRS_DONE && lift_top && rec6_anchor &&
         fabsf(rec_tht_l) <= 0.01f && fabsf(rec_tht_r) <= 0.01f &&
         chassis_cmd_recv.chassis_mode == CHASSIS_WHEELLEG_DRIVE;
     const uint32_t now_ms = HAL_GetTick();
@@ -760,10 +822,12 @@ void ChassisTask()
     /* 窗口只限制新触发。已开始的动作独立收尾，急停和恢复状态优先。 */
     if (prone_rec_state == PRS_DONE)
     {
+        if (new_hits && !StepLegMotion_ActiveMask())
+            step_arc_selected = (chassis_cmd_recv.leg_length_target == 0.35f);
         step_plan_l = StepLegMotion_Update(&step_leg_motion[0], new_hits & GRF_AIR_LEFT,
-                                          l_theta_body, ten_balance_observe.l_leg_length);
+                                          l_theta_body, ten_balance_observe.l_leg_length, step_arc_selected);
         step_plan_r = StepLegMotion_Update(&step_leg_motion[1], new_hits & GRF_AIR_RIGHT,
-                                          r_theta_body, ten_balance_observe.r_leg_length);
+                                          r_theta_body, ten_balance_observe.r_leg_length, step_arc_selected);
     }
     else
     {
@@ -812,7 +876,7 @@ void ChassisTask()
                      fabsf(rec_tht_l) <= 0.01f && fabsf(rec_tht_r) <= 0.01f,
     };
     ChassisJumpReference_s jump_ref = {0};
-    if (prone_rec_state == PRS_DONE)
+    if (!was_retracting && prone_rec_state == PRS_DONE)
     {
         ChassisJump_Update((chassis_jump_cmd_e)chassis_cmd_recv.jump_command,
                             &jump_input, &jump_ref);
@@ -850,6 +914,60 @@ void ChassisTask()
     ChassisJump_Reanchor(&ten_balance_observe, &ten_targets);
 #endif
 
+    /* 先看本拍动作归属，确认可由完整 LQR 托住后才开始收短两条腿。 */
+    if (was_retracting || park_command == CHASSIS_PARK_REQUEST)
+    {
+        const ChassisParkInput_s park_input = {
+            .command = park_command,
+            .now_ms = now_ms,
+            .length = {ten_balance_observe.l_leg_length, ten_balance_observe.r_leg_length},
+            .can_balance = prone_rec_state == PRS_DONE && lift_top && rec6_anchor &&
+                           !wheel_block_mask &&
+                           fabsf(l_theta_body) <= REC_UPRIGHT_THETA_RAD &&
+                           fabsf(r_theta_body) <= REC_UPRIGHT_THETA_RAD &&
+                           fabsf(pitch_rad) <= REC_UPRIGHT_PITCH_RAD &&
+                           fabsf(roll_rad) <= REC_UPRIGHT_ROLL_RAD
+#if WHEELLEG_JUMP_ENABLE
+                           && !jump_ref.active && jump_ref.length_target <= 0.0f
+#endif
+                           ,
+            .feedback_ready = ChassisParkFeedbackReady(),
+        };
+        ChassisParkReference_s park_ref;
+        ChassisPark_Update(&park_input, &park_ref);
+        if (chassis_park_state == CHASSIS_PARK_STOPPED)
+        {
+            ChassisZeroForceEdge(1, 0);
+            return;
+        }
+
+        if (chassis_park_state == CHASSIS_PARK_RETRACTING)
+        {
+            if (!was_retracting)
+            {
+                ten_targets.s_target = ten_balance_observe.s;
+                ten_targets.yaw_target = ten_balance_observe.yaw;
+                step_window_active = 0;
+                StepCollision_Reset();
+            }
+            ten_targets.ds_target = ten_targets.dyaw_target = 0.0f;
+            ten_targets.yaw_target = ten_balance_observe.yaw +
+                rec_wrap_pi(ten_targets.yaw_target - ten_balance_observe.yaw);
+            ten_targets.l_leg_length_target = park_ref.length[0];
+            ten_targets.r_leg_length_target = park_ref.length[1];
+            plan_l.length_step = park_ref.step[0];
+            plan_r.length_step = park_ref.step[1];
+        }
+        else
+        {
+            /* 上拨取消时保留本拍收腿参考，下一拍由 S5 从实测腿长接回。 */
+            lift_anchor = lift_top = rec6_anchor = 0;
+            ten_targets.l_leg_length_target = prev_len_l;
+            ten_targets.r_leg_length_target = prev_len_r;
+            plan_l = plan_r = (LegFrictionPlan_s){0};
+        }
+    }
+
     /* 动作目标仅作用于本拍，退出试验后普通平衡不会接到遗留的后摆目标。 */
     ten_balance_target step_targets;
     const ten_balance_target *control_targets = &ten_targets;
@@ -862,7 +980,8 @@ void ChassisTask()
             step_ref_mask |= GRF_AIR_LEFT;
             step_targets.l_leg_length_target = step_leg_motion[0].length_target;
             step_targets.l_theta_target = step_leg_motion[0].theta_body_target - pitch_rad;
-            step_targets.l_dtheta_target = -chassis_IMU_data->Gyro[0];
+            step_targets.l_dtheta_target = (step_arc_selected ? step_plan_l.theta_speed : 0.0f)
+                                         - chassis_IMU_data->Gyro[0];
             plan_l = step_plan_l;
         }
         if ((step_leg_mask & GRF_AIR_RIGHT) && step_leg_motion[1].length_target > 0.0f)
@@ -870,7 +989,8 @@ void ChassisTask()
             step_ref_mask |= GRF_AIR_RIGHT;
             step_targets.r_leg_length_target = step_leg_motion[1].length_target;
             step_targets.r_theta_target = step_leg_motion[1].theta_body_target - pitch_rad;
-            step_targets.r_dtheta_target = -chassis_IMU_data->Gyro[0];
+            step_targets.r_dtheta_target = (step_arc_selected ? step_plan_r.theta_speed : 0.0f)
+                                         - chassis_IMU_data->Gyro[0];
             plan_r = step_plan_r;
         }
         control_targets = &step_targets;
@@ -878,7 +998,27 @@ void ChassisTask()
     dbg_len_l = control_targets->l_leg_length_target;
     dbg_len_r = control_targets->r_leg_length_target;
 
-    LQR_calc(&ten_balance_observe, &ten_targets, control_targets,
+    /* EP 每拍只取一次偏置，两侧同时生效，避免调参时引入左右摆角差。 */
+    ten_balance_target balance_ref = ten_targets;
+    const float theta_offset = leg_theta_offset_rad;
+    const uint8_t normal_balance =
+        prone_rec_state == PRS_DONE && lift_top && rec6_anchor &&
+        fabsf(rec_tht_l) <= 0.01f && fabsf(rec_tht_r) <= 0.01f &&
+        !wheel_block_mask &&
+        (drive || chassis_park_state == CHASSIS_PARK_RETRACTING ||
+         chassis_cmd_recv.chassis_mode == CHASSIS_NO_FOLLOW)
+#if WHEELLEG_JUMP_ENABLE
+        && !jump_ref.active
+#endif
+        ;
+
+    if (normal_balance && theta_offset != 0.0f)
+    {
+        balance_ref.l_theta_target += theta_offset;
+        balance_ref.r_theta_target += theta_offset;
+    }
+
+    LQR_calc(&ten_balance_observe, &balance_ref, control_targets,
              wheel_block_mask, step_ref_mask, &feedback, &four_control_datas);
 #if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_POSITION_HOLD
     if (feedback.position_deadband > 0.0f && prone_rec_state == PRS_DONE &&
@@ -917,8 +1057,12 @@ void ChassisTask()
     const float normal_kv = use_held_velocity ? JUMP_LEG_KV_VEL : leg_kv_vel;
     const float l_length_error = control_targets->l_leg_length_target - ten_balance_observe.l_leg_length;
     const float r_length_error = control_targets->r_leg_length_target - ten_balance_observe.r_leg_length;
-    float l_pid_out = leg_kp_pos * l_length_error - normal_kv * l_dot;
-    float r_pid_out = leg_kp_pos * r_length_error - normal_kv * r_dot;
+    const float l_length_speed_ref = step_arc_selected && (step_ref_mask & GRF_AIR_LEFT)
+                                   ? step_plan_l.length_step / CHASSIS_TICK_S : 0.0f;
+    const float r_length_speed_ref = step_arc_selected && (step_ref_mask & GRF_AIR_RIGHT)
+                                   ? step_plan_r.length_step / CHASSIS_TICK_S : 0.0f;
+    float l_pid_out = leg_kp_pos * l_length_error + normal_kv * (l_length_speed_ref - l_dot);
+    float r_pid_out = leg_kp_pos * r_length_error + normal_kv * (r_length_speed_ref - r_dot);
     /* 腿长误差门限幅(南航金城 stand_PID MaxOut 思路,防恢复段目标跳变弹车):
      * |目标-实测| 超 rec_push_band 期间 PID 分量钳 ±rec_push_max,
      * 误差进带(正常平衡/行驶,误差毫米级)恢复全量 ±LEG_PID_OUT_MAX。 */
