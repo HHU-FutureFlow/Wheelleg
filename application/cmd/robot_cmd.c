@@ -181,6 +181,8 @@ static void RemoteControlSet(const RC_ctrl_t *input)
 #define WHEELLEG_VX_MAX   1.5f   /* 满杆前后速度幅值 m/s，2026-11-25 按要求 1.0→1.5，待实车验证 */
 #define WHEELLEG_WZ_MAX   2.0f   /* 满杆转向角速度 rad/s,wz>0=左转=LQR yaw正方向 */
 #define RC_CMD_LPF_ALPHA  0.15f  /* 指令一阶低通系数(200Hz,τ≈25ms) */
+#define RC_STICK_SPIN_TH  600.0f /* 右杆水平推到最左/最右(|值|>600,满杆660)触发小陀螺,阈值可按硬件手感调 */
+#define RC_STICK_FWD_DB_SPIN 250.0f /* 小陀螺激活时的前进死区: 推X轴触发陀螺的Y向耦合蹭量(<10%满杆)不再误发前进 */
 
     /* 前后: 右杆竖直(CH2,两种遥控一致);
      * 转向: 左杆水平 —— DT7 是 CH2/rocker_l_,FS-i6X SBUS 是 CH4/rocker_l1(台架确认) */
@@ -192,12 +194,22 @@ static void RemoteControlSet(const RC_ctrl_t *input)
     float stick_forward = (float)input->rc.rocker_r1;
     float stick_turn    = (float)input->rc.RC_STICK_TURN;
 
-    /* 死区 + 归一化缩放 */
+    /* 小陀螺方向判定先于 vx 缩放: 陀螺激活时前进死区分档,防推 X 轴的
+     * Y 向耦合蹭量误发前进指令,污染"纯陀螺机体偏移"测试与比赛边转边推。 */
+    int8_t spin_cmd = 0;
+    if ((float)input->rc.rocker_r_ > RC_STICK_SPIN_TH)
+        spin_cmd = -1;
+    else if ((float)input->rc.rocker_r_ < -RC_STICK_SPIN_TH)
+        spin_cmd = 1;
+    chassis_cmd_send.spin_command = spin_cmd;
+
+    /* 死区 + 归一化缩放(前进死区: 陀螺激活 250 / 常规 20) */
     float vx_cmd = 0.0f, wz_cmd = 0.0f;
-    if (stick_forward > RC_STICK_DEADBAND)
-        vx_cmd = (stick_forward - RC_STICK_DEADBAND) / (660.0f - RC_STICK_DEADBAND) * WHEELLEG_VX_MAX;
-    else if (stick_forward < -RC_STICK_DEADBAND)
-        vx_cmd = (stick_forward + RC_STICK_DEADBAND) / (660.0f - RC_STICK_DEADBAND) * WHEELLEG_VX_MAX;
+    const float vx_db = (spin_cmd != 0) ? RC_STICK_FWD_DB_SPIN : RC_STICK_DEADBAND;
+    if (stick_forward > vx_db)
+        vx_cmd = (stick_forward - vx_db) / (660.0f - vx_db) * WHEELLEG_VX_MAX;
+    else if (stick_forward < -vx_db)
+        vx_cmd = (stick_forward + vx_db) / (660.0f - vx_db) * WHEELLEG_VX_MAX;
     if (stick_turn > RC_STICK_DEADBAND)
         wz_cmd = -(stick_turn - RC_STICK_DEADBAND) / (660.0f - RC_STICK_DEADBAND) * WHEELLEG_WZ_MAX;
     else if (stick_turn < -RC_STICK_DEADBAND)
@@ -406,6 +418,7 @@ static void ChassisControlSet(void)
     chassis_cmd_send.vx = 0.0f;
     chassis_cmd_send.vy = 0.0f;
     chassis_cmd_send.wz = 0.0f;
+    chassis_cmd_send.spin_command = 0; /* 非遥控行驶路径(站立/锁定/键鼠)统一归零,陀螺只在 SBUS 行驶态解析 */
 #if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_NONE
     chassis_cmd_send.chassis_mode = CHASSIS_STANDING_TEST;
 #else

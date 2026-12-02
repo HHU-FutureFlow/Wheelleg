@@ -72,6 +72,15 @@ volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
 volatile float gyro_z_bias = 0.0f;       /* rad/s,陀螺Z零偏,静止漂移实测 -2.5°/min≈-0.0007 */
 volatile uint8_t gyro_z_calib_stage = 0; /* 0=未开始 1=快采中 2=EMA跟踪,ep 可观测 */
 
+/* ===== 小陀螺（2026-12-01, UNTESTED）=====
+ * 无云台整车恒速自旋: cmd 层右杆水平推满两端下发 ±1(左+右-), 行驶分支把
+ * turn_speed 与 dyaw_target 切为 spin_wz*方向 —— LQR dyaw 通道从阻尼切成
+ * 旋转速度环(x[3]=dyaw-目标, K 不变), 结构与 vx 控速同构(速度目标定转速+
+ * 位置目标跟随)。转速幅值只在此处, 方向由 cmd 的 spin_command 符号乘出。
+ * 轮速余量: 3rad/s→差动±0.72m/s 轮缘≈115rpm, 3508 输出轴额定~469rpm,
+ * 结构上限~7rad/s; 再高瓶颈为轮胎侧滑与 φ 通道耦合。 */
+volatile float spin_wz = 6.0f; /* rad/s, 陀螺转速幅值(左转正); 低值起步, 稳定后 ep 上调 */
+
 /* ===== 恢复状态机/翻倒保护参数与实现见 chassis_recovery.c/h =====
  * 主流程引用其共享量: prone_rec_state / rec2_ramp / cur_l,r / rec_tht_l,r /
  * lift_anchor, lift_top / rec6_anchor / prot_armed / prot_enable 及 rec 前缀参数。 */
@@ -295,6 +304,7 @@ static uint8_t last_wheel_block_mask = 0; /* 两侧恢复轮控前重锚里程�
 static uint8_t drive_last = 0; /* 行驶模式锁存,零力恢复时置0强制重新锚定 */
 static uint8_t standing_last = 0; /* 站立测试模式锁存,进入沿锚定 yaw */
 static uint8_t lock_last = 0;     /* 锁定模式锁存,进入沿冻结 s/yaw 目标 */
+static uint8_t spin_last = 0;     /* 小陀螺锁存: 开/关沿重锚 yaw_target(防旧目标残差/回转) */
 /* 陀螺Z零偏标定状态 + 去零偏 yaw 积分状态(2026-11-23 恢复 27ea99e) */
 static float bias_ema = 0.0f;      /* 标定内部 EMA 值(ep 读 gyro_z_bias 即可) */
 static uint16_t calib_cnt = 0;     /* 快采窗口已采拍数 */
@@ -355,6 +365,7 @@ static uint8_t ChassisZeroForceEdge(uint8_t zero_force, uint8_t confirm_recovery
             drive_last = 0;
             standing_last = 0;
             lock_last = 0;
+            spin_last = 0; /* 与三模式锁存同理: 急停期冻结, 不清则恢复后开关沿不触发 */
             /* 使能沿:去零偏 yaw 积分对齐当前 IMU yaw(此时车刚被摆正) */
             yaw_ctrl = chassis_IMU_data->Yaw * DEGREE_2_RAD;
             yaw_raw_prev = yaw_ctrl;
@@ -498,10 +509,24 @@ static void ChassisCommandTargets(uint8_t protected_air_at_start,
         }
         if (!protected_air_at_start)
         {
-            turn_speed = chassis_cmd_recv.wz;
+            const int8_t spin_cmd = chassis_cmd_recv.spin_command;
+            const uint8_t spin_active = spin_cmd != 0;
+            /* 小陀螺: dyaw_target 置转速指令, LQR dyaw 通道变旋转速度环;
+             * yaw_target 照旧积分跟随(yaw 误差≈0, 与 dyaw 环不打架)。
+             * 开沿重锚=清旧目标残差干净起步; 关沿重锚=dyaw_target 回 0 阻尼
+             * 刹车后停在当前朝向, 不回转旧航向。 */
+            turn_speed = spin_active ? spin_wz * (float)spin_cmd : chassis_cmd_recv.wz;
+            if (spin_active != spin_last)
+                ten_targets.yaw_target = ten_balance_observe.yaw;
+            spin_last = spin_active;
+            ten_targets.dyaw_target = spin_active ? spin_wz * (float)spin_cmd : 0.0f;
             ten_targets.yaw_target += turn_speed * CHASSIS_TICK_S;
         }
-        ten_targets.dyaw_target = 0.0f;
+        else
+        {
+            ten_targets.dyaw_target = 0.0f; /* 悬空保护期阻尼照旧, 陀螺目标不带入 */
+            spin_last = 0;                  /* 期间按关闭计, 恢复后重推杆走开沿 */
+        }
     }
         else
         {
@@ -558,7 +583,7 @@ static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
             r_tb = cur_r;
             kp = rec_pd_kp; kd = rec_pd_kd; tp_max = rec_pd_tp_max;
         }
-        /* 阻尼项用机体系角速度(l_dtheta+Gyro[0], balance.c 里 l_dtheta 已减 Gyro[0]):
+        /* 阻尼项用机体系摆速：减去 balance.c 叠加的 dphi，消除世界系换算。
          * 位置项 θ_body 是体系量, 阻尼必须同坐标系 —— 顶升时 pitch 快速变化,
          * 世界系阻尼会引入额外力矩分量(外部审查实锤)。
          * 位置误差必须 wrap: 目标 cur/追赶目标是连续累计角(可超 ±π), θ_body 是
@@ -566,9 +591,9 @@ static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
          * 跳 2π: PD 钳位饱和 + 追逐目标在折返空间符号反转 → 腿持续飞转直到段
          * 超时(设计规范本就要求 wrap(目标−实测), 此前实现遗漏)。 */
         float lt4 = kp * rec_wrap_pi(l_tb - l_theta_body)
-                    - kd * (ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0]);
+                    - kd * (ten_balance_observe.l_dtheta - ten_balance_observe.dphi);
         float rt4 = kp * rec_wrap_pi(r_tb - r_theta_body)
-                    - kd * (ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0]);
+                    - kd * (ten_balance_observe.r_dtheta - ten_balance_observe.dphi);
         LIMIT_MIN_MAX(lt4, -tp_max, tp_max);
         LIMIT_MIN_MAX(rt4, -tp_max, tp_max);
         four_control_datas.l_Tp = lt4;
@@ -583,9 +608,9 @@ static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
          * 误差同样必须 wrap —— 过顶对齐后 cur 带 2π 累计偏移, 裸相减会让
          * "PD 支撑力"变成满钳位飞转力(见上方覆盖块注释)。 */
         float lt4 = rec_pd_kp * rec_wrap_pi(cur_l - l_theta_body)
-                    - rec_pd_kd * (ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0]);
+                    - rec_pd_kd * (ten_balance_observe.l_dtheta - ten_balance_observe.dphi);
         float rt4 = rec_pd_kp * rec_wrap_pi(cur_r - r_theta_body)
-                    - rec_pd_kd * (ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0]);
+                    - rec_pd_kd * (ten_balance_observe.r_dtheta - ten_balance_observe.dphi);
         LIMIT_MIN_MAX(lt4, -rec_pd_tp_max, rec_pd_tp_max);
         LIMIT_MIN_MAX(rt4, -rec_pd_tp_max, rec_pd_tp_max);
         four_control_datas.l_Tp = lt4 * (1.0f - rec2_ramp)
@@ -981,7 +1006,7 @@ void ChassisTask()
             step_targets.l_leg_length_target = step_leg_motion[0].length_target;
             step_targets.l_theta_target = step_leg_motion[0].theta_body_target - pitch_rad;
             step_targets.l_dtheta_target = (step_arc_selected ? step_plan_l.theta_speed : 0.0f)
-                                         - chassis_IMU_data->Gyro[0];
+                                         + ten_balance_observe.dphi;
             plan_l = step_plan_l;
         }
         if ((step_leg_mask & GRF_AIR_RIGHT) && step_leg_motion[1].length_target > 0.0f)
@@ -990,7 +1015,7 @@ void ChassisTask()
             step_targets.r_leg_length_target = step_leg_motion[1].length_target;
             step_targets.r_theta_target = step_leg_motion[1].theta_body_target - pitch_rad;
             step_targets.r_dtheta_target = (step_arc_selected ? step_plan_r.theta_speed : 0.0f)
-                                         - chassis_IMU_data->Gyro[0];
+                                         + ten_balance_observe.dphi;
             plan_r = step_plan_r;
         }
         control_targets = &step_targets;
