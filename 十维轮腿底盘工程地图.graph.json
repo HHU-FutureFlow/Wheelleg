@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "projectId": "project_1c20792b-82d4-4cbe-8cf0-437e0c68705b",
   "title": "十维轮腿底盘 · 工程地图",
-  "revision": 119,
+  "revision": 122,
   "rootSceneId": "root",
   "sourceRoots": {
     "firmware": {
@@ -15,7 +15,7 @@
         "sceneId": "root",
         "id": "command",
         "label": "遥控与命令生成",
-        "description": "普通固件的 SBUS、DBUS 与 VT‑02 命令仲裁。SBUS 另发收腿停放、跳跃和触阶意图。",
+        "description": "普通固件的 SBUS、DBUS 与 VT‑02 命令仲裁。SBUS 另发收腿停放、跳跃、触阶意图和小陀螺方向。",
         "kind": "input",
         "status": "implemented",
         "sourceRefs": [
@@ -39,7 +39,7 @@
         "metadata": {
           "explanation": {
             "receives": "遥控器、VT‑02 键鼠帧。",
-            "process": "按遥控在线状态仲裁，解码并发布行驶、腿长、SW0 收腿停放、SW1 触阶、跳跃与急停指令。",
+            "process": "按遥控在线状态仲裁，解码并发布行驶、腿长、SW0 收腿停放、SW1 触阶、跳跃、急停与小陀螺方向指令（SBUS 右杆水平推满两端）。",
             "produces": "每轮发布底盘命令。",
             "decisions": [
               "遥控器在线 → 独占命令。",
@@ -599,8 +599,8 @@
         "metadata": {
           "explanation": {
             "receives": "遥控通道快照与在线状态。SBUS 的 SW0 是收腿停放开关。",
-            "process": "SW0 下挡锁存停放，同时停止行驶和跳跃输入。行驶时，SW1 上到下递增触阶请求。 前后摇杆经过死区和一阶低通，满杆速度指令幅值为 1.5 m/s。",
-            "produces": "vx、wz、腿长挡位、跳跃意图和开窗序号。SW0 另发运行、收腿或下挡掉线。",
+            "process": "SW0 下挡锁存停放，同时停止行驶和跳跃输入。行驶时，SW1 上到下递增触阶请求。 前后摇杆经过死区和一阶低通，满杆速度指令幅值为 1.5 m/s；小陀螺激活时前进死区 250（RC_STICK_FWD_DB_SPIN，防推杆 X/Y 耦合误发前进），常规 20。 右杆水平推满两端（|值|>600，阈值 RC_STICK_SPIN_TH）触发小陀螺：最左 +1 左转、最右 −1 右转，回中 0。",
+            "produces": "vx、wz、spin_command、腿长挡位、跳跃意图和开窗序号。SW0 另发运行、收腿或下挡掉线。",
             "decisions": [
               "在线下挡 → 请求收腿。",
               "下挡期间掉线 → 保持停放请求并要求立即零力。",
@@ -1338,32 +1338,32 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 28,
-            "endLine": 186,
+            "line": 29,
+            "endLine": 203,
             "symbol": "连杆、轮端与 BalanceObserve",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 725,
-            "endLine": 748,
+            "line": 744,
+            "endLine": 761,
             "symbol": "反馈读入与连杆解算(含左右取号)",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 737,
-            "endLine": 746,
+            "line": 763,
+            "endLine": 772,
             "symbol": "陀螺Z零偏修正(观测段)",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
           "explanation": {
             "receives": "四关节、两轮、惯导；偏航腿项使用本段计算前的腿长目标。",
-            "process": "做符号归一、五连杆运动学、轮端里程、十维状态组装。",
+            "process": "归一电机符号，解算五连杆和轮端里程，再用惯导姿态及三轴陀螺组装十维状态。俯仰率采用欧拉角换算，避免侧倾自旋误入前后反馈。",
             "produces": "十维状态、左右腿长、机体系摆角和几何参数。",
             "decisions": []
           }
@@ -1483,7 +1483,7 @@
         "metadata": {
           "explanation": {
             "receives": "模式命令、底盘观测、原始离地位。 EP 可调的两腿共用偏置（rad，默认 0）。",
-            "process": "生成站立与行驶参考，执行自起与登阶。跳跃单独读命令和双侧离地条件，给腿长与 LQR 提供相位参考。 在调用 LQR 前读取一次共用偏置，应用到本拍的正常平衡目标。 S4 交接当拍起，状态机给 S4/S5 两腿相同的零基础摆角目标。 35 cm 高档登阶侧使用弧线摆角和摆速参考。",
+            "process": "生成站立与行驶参考，执行自起与登阶。跳跃单独读命令和双侧离地条件，给腿长与 LQR 提供相位参考。 在调用 LQR 前读取一次共用偏置，应用到本拍的正常平衡目标。 S4 交接当拍起，状态机给 S4/S5 两腿相同的零基础摆角目标。 35 cm 高档登阶侧使用弧线摆角和摆速参考。 小陀螺激活时 turn_speed 与 dyaw_target 同切为 spin_wz×方向（LQR dyaw 通道变旋转速度环，yaw_target 照旧积分跟随）；开/关沿重锚 yaw_target，悬空保护期按关闭处理。",
             "produces": "普通目标、本拍有效腿目标、轮受阻位、动作参考和撤力决定。",
             "decisions": [
               "起立收尾完成、双轮承载且处于正常锁定站立或行驶，跳跃动作未激活时 → 左右世界系腿角目标叠加同一偏置。",
@@ -1506,18 +1506,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/LQR.c",
-            "line": 126,
-            "endLine": 233,
+            "line": 131,
+            "endLine": 236,
             "symbol": "LQR_calc",
-            "revision": "9033f77 + LESO 左髋修正工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 1001,
-            "endLine": 1022,
+            "line": 1026,
+            "endLine": 1047,
             "symbol": "ChassisTask 常态平衡腿角偏置",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
@@ -1530,9 +1530,9 @@
         ],
         "metadata": {
           "explanation": {
-            "receives": "十维状态、普通/登阶参考、受阻和参考掩码、跳跃相位参考。 正常平衡参考可带左右共用的在线腿角偏置。 S4 交接当拍至 S5 的双腿基础摆角为零。 观测器也直接读取 chassis_dbg 中上一拍的左右轮和四路关节力矩指令。",
+            "receives": "十维状态、普通/登阶参考、受阻和参考掩码、跳跃相位参考。 正常平衡参考可带左右共用的在线腿角偏置。 S4 交接当拍至 S5 的双腿基础摆角为零。 dyaw 误差按 dyaw−dyaw_target 计算，正常行驶目标为 0（阻尼），小陀螺时为转速指令（速度环）。 观测器也直接读取 chassis_dbg 中上一拍的左右轮和四路关节力矩指令。",
             "process": "按平均腿长选择 K。跳跃相位可缩放对应反馈列。受阻侧走按侧摆矩，支撑侧选适用的反馈列。 35 cm 高档登阶侧使用弧线摆角和摆速参考。 正常平衡时估计四路等效扰动力矩，按补偿增益修正反馈输出。",
-            "produces": "左右轮矩与左右摆矩，交给下游模式裁决。",
+            "produces": "左右轮矩与左右摆矩，交给下游模式裁决。 俯仰和两侧摆速反馈共用观测端换算后的欧拉俯仰率。",
             "decisions": []
           }
         },
@@ -1549,32 +1549,32 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 535,
-            "endLine": 598,
+            "line": 567,
+            "endLine": 623,
             "symbol": "恢复摆角 PD 和 LQR 交接(ChassisApplyRecoveryOverride)",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 1044,
-            "endLine": 1078,
+            "line": 1069,
+            "endLine": 1101,
             "symbol": "实测腿速阻尼与腿长 PID",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 1079,
-            "endLine": 1129,
+            "line": 1103,
+            "endLine": 1153,
             "symbol": "承重前馈、跳跃腿力替换与差模",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
           "explanation": {
             "receives": "LQR 候选、恢复上下文、实测姿态与腿长、跳跃相位参考。",
-            "process": "按恢复状态替换或混合 LQR。腿长速度与机体系摆角速度继续提供反馈阻尼，按侧选择常态或跳跃轴向力。零力门控后对有效阶段加入差模摆矩。 高档登阶侧用弧线腿长增量换算参考速度，与实测腿速的差进入轴向阻尼。",
+            "process": "按恢复状态替换或混合 LQR。腿长速度与机体系摆角速度继续提供反馈阻尼，按侧选择常态或跳跃轴向力。零力门控后对有效阶段加入差模摆矩。 高档登阶侧用弧线腿长增量换算参考速度，与实测腿速的差进入轴向阻尼。 恢复阻尼从世界系腿摆速减去 dφ，取得机体系摆速。",
             "produces": "作为执行器基础力矩来源的轮矩、虚拟摆矩与轴向腿力。",
             "decisions": []
           }
@@ -1719,25 +1719,25 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 28,
-            "endLine": 45,
+            "line": 29,
+            "endLine": 85,
             "symbol": "右腿 α、β、摆角及速度",
-            "revision": "c2da24e + 2026-11-22 右腿对称标定"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 131,
-            "endLine": 178,
+            "line": 144,
+            "endLine": 190,
             "symbol": "左腿镜像解算",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 18,
+            "line": 19,
             "symbol": "满伸防翻解",
-            "revision": "2026-11-21 合并工作区",
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区",
             "endLine": 26
           }
         ],
@@ -1761,18 +1761,18 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 84,
-            "endLine": 95,
+            "line": 87,
+            "endLine": 97,
             "symbol": "r_wheel_control",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 177,
-            "endLine": 186,
+            "line": 192,
+            "endLine": 203,
             "symbol": "l_wheel_control",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
@@ -1795,10 +1795,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 96,
-            "endLine": 126,
+            "line": 99,
+            "endLine": 140,
             "symbol": "BalanceObserve",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
@@ -1811,10 +1811,12 @@
         ],
         "metadata": {
           "explanation": {
-            "receives": "腿坐标、轮里程、Pitch/Gyro。",
-            "process": "轮端做左右均值；腿摆减 Pitch，摆速减 Gyro[0]；φ 和 dφ 采用负俯仰。",
+            "receives": "腿坐标和机体系摆速、轮里程、惯导俯仰及横滚角和三轴陀螺。",
+            "process": "轮端里程和速度取左右均值。用三轴陀螺与姿态换算欧拉俯仰率，机身 φ 和 dφ 为负俯仰角及角速度。机体系腿摆角和摆速分别叠加 φ 和 dφ，得到世界系反馈。",
             "produces": "十维状态与左右实测腿长；初步 yaw 读 IMU。",
-            "decisions": []
+            "decisions": [
+              "横滚角余弦的绝对值不大于 0.25 → 俯仰速度沿用机体 X 轴角速度，避免在欧拉角奇异位形附近放大噪声。"
+            ]
           }
         }
       },
@@ -1871,16 +1873,16 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 725,
-            "endLine": 764,
+            "line": 744,
+            "endLine": 779,
             "symbol": "ChassisTask 观测段",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
           "explanation": {
             "receives": "已重构偏航的状态、腿几何、轮速和 IMU。",
-            "process": "列出底盘闭环后半拍使用的数据。",
+            "process": "把带去偏航向和换算后俯仰/摆速的十维状态交给底盘闭环后半拍。",
             "produces": "LQR 观测、GRF/VMC 几何与调试量。",
             "decisions": []
           }
@@ -2491,10 +2493,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 580,
-            "endLine": 598,
+            "line": 602,
+            "endLine": 623,
             "symbol": "摆矩混合(LQR 交接)",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
@@ -2508,7 +2510,7 @@
         "metadata": {
           "explanation": {
             "receives": "两腿到位的交接条件、实测 s/yaw 和阶段时间。",
-            "process": "从交接当拍起，LQR 使用左右零世界系摆角参考。保持低腿长，重启 GRF 静默，让 PD 摆矩逐步退出、LQR 输出逐步增大。",
+            "process": "从交接当拍起，LQR 使用左右零世界系摆角参考。保持低腿长，重启 GRF 静默，让 PD 摆矩逐步退出、LQR 输出逐步增大。 混合分支以世界系腿摆速减 dφ 得到 PD 的机体系阻尼速度。",
             "produces": "零基础摆角目标、PD/LQR 混合参数和 S5 入口。",
             "decisions": [
               "斜坡达到 1 → S5 闭环升腿。"
@@ -2934,24 +2936,24 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 973,
-            "endLine": 996,
+            "line": 996,
+            "endLine": 1022,
             "symbol": "登阶位置/摆速注入",
-            "revision": "9033f77 + 高档髋系弧线工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 1057,
-            "endLine": 1072,
+            "line": 1085,
+            "endLine": 1101,
             "symbol": "登阶腿长速度误差反馈",
-            "revision": "9033f77 + 高档髋系弧线工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
           "explanation": {
-            "receives": "逐侧动作目标、参考增量、摆速及 Pitch/Gyro 补偿。",
-            "process": "把摆角目标换到世界系。高档动作侧的弧线摆速加入摆速目标，腿长增量换算成轴向参考速度。",
+            "receives": "逐侧动作目标、参考增量、机体系摆速及观测 φ/dφ。",
+            "process": "机体系摆角和摆速参考分别叠加 φ 和 dφ，供世界系摆角和摆速误差计算。高档动作侧使用弧线摆速，腿长增量换算为轴向参考速度。",
             "produces": "动作参考、参考有效位与高档腿长速度反馈项。",
             "decisions": []
           }
@@ -3035,26 +3037,26 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/LQR.c",
-            "line": 116,
-            "endLine": 126,
+            "line": 149,
+            "endLine": 159,
             "symbol": "x[0..9]",
-            "revision": "a2b6813"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/LQR.c",
-            "line": 91,
-            "endLine": 95,
+            "line": 124,
+            "endLine": 129,
             "symbol": "位置软死区",
-            "revision": "a2b6813"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 1001,
-            "endLine": 1022,
+            "line": 1026,
+            "endLine": 1047,
             "symbol": "ChassisTask 常态平衡腿角偏置",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
@@ -3068,7 +3070,7 @@
         "metadata": {
           "explanation": {
             "receives": "十维状态、恢复改写后的普通目标。 正常平衡时使用已叠加共用偏置的左右目标角。 进入 S4 的当拍和 S5 统一从零基础摆角计算。",
-            "process": "实测减目标形成十维误差。跳跃相位或可选常态位置保持启用时，位移误差使用 2 cm 软死区。",
+            "process": "实测减目标形成十维误差。俯仰速度和两腿摆速均使用换算后的欧拉俯仰率。跳跃相位或可选常态位置保持启用时，位移误差使用 2 cm 软死区。",
             "produces": "x[10]。",
             "decisions": []
           }
@@ -3234,24 +3236,24 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 543,
-            "endLine": 579,
+            "line": 567,
+            "endLine": 601,
             "symbol": "PD 替换",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           },
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 580,
-            "endLine": 598,
+            "line": 602,
+            "endLine": 623,
             "symbol": "平衡接管保持分量",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
           "explanation": {
             "receives": "恢复目标、实测 θ_body 和同坐标系角速度。",
-            "process": "用 wrap 后的角误差与阻尼生成摆矩，按阶段钳位。",
+            "process": "从世界系腿摆速减去观测 dφ 得到机体系摆速。用归一后的角误差和机体系阻尼生成摆矩，然后按阶段钳位。",
             "produces": "恢复 PD 摆矩。",
             "decisions": []
           }
@@ -3268,10 +3270,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/chassis.c",
-            "line": 535,
-            "endLine": 598,
+            "line": 567,
+            "endLine": 623,
             "symbol": "纯 PD、混合和 LQR",
-            "revision": "0e0c0a1 + SW0 收腿零力工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {
@@ -3936,10 +3938,10 @@
           {
             "rootId": "firmware",
             "path": "application/chassis/balance.c",
-            "line": 47,
-            "endLine": 77,
+            "line": 50,
+            "endLine": 78,
             "symbol": "腿部用到的连杆几何",
-            "revision": "2026-11-21 合并工作区"
+            "revision": "3175ac0 + 2026-12-02 俯仰率修正工作区"
           }
         ],
         "metadata": {

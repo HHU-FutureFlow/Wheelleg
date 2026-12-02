@@ -228,6 +228,7 @@ typedef struct
     uint32_t step_window_request; /* SBUS SW1 有效上→下时递增，底盘消费一次 */
     uint8_t jump_command;        /* chassis_jump_cmd_e，SBUS 跳跃按住、松杆或取消 */
     uint8_t park_command;        /* chassis_park_cmd_e，SBUS SW0 停放及其掉线锁存 */
+    int8_t spin_command;         /* 小陀螺: 0=关, +1=左转陀螺, -1=右转陀螺(右杆水平推满两端触发) */
 
 } Chassis_Ctrl_Cmd_s;
 

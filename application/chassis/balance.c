@@ -1,5 +1,6 @@
 #include "balance.h"
 #include "chassis.h"
+#include "general_def.h"
 #include "math.h"
 
 /* 把角度归一化到 [lo, lo+2π)。
@@ -104,14 +105,26 @@ void BalanceObserve(ten_balance_observation *ten_observe)
     ten_observe->yaw = chassis_IMU_data->Yaw* 0.01745329252f;//正负须规定
     ten_observe->dyaw =chassis_IMU_data->Gyro[2];
     
-    ten_observe->phi = -chassis_IMU_data->Pitch* 0.01745329252f;
-    ten_observe->dphi =-chassis_IMU_data->Gyro[0];
+    const float pitch = chassis_IMU_data->Pitch * DEGREE_2_RAD;
+    const float roll = chassis_IMU_data->Roll * DEGREE_2_RAD;
+    const float *gyro = chassis_IMU_data->Gyro;
+    const float cos_roll = cosf(roll);
+    float pitch_rate = gyro[0];
+    /* EKF 采用 Rz(Yaw) Ry(Roll) Rx(Pitch)。侧倾自旋时，机体 X 轴角速度含偏航投影。
+     * 接近欧拉角奇异位形时沿用机体轴速度，避免恢复过程中放大噪声。 */
+    if (fabsf(cos_roll) > 0.25f)
+    {
+        pitch_rate += (gyro[1] * sinf(pitch) + gyro[2] * cosf(pitch)) *
+                      (sinf(roll) / cos_roll);
+    }
+    ten_observe->phi = -pitch;
+    ten_observe->dphi = -pitch_rate;
 
-    ten_observe->l_theta =l_leg_theta_calculate(&l_leg, 0, 1)-chassis_IMU_data->Pitch* 0.01745329252f;
-    ten_observe->l_dtheta =l_leg_theta_rate_calculate(&l_leg)-chassis_IMU_data->Gyro[0];
-
-    ten_observe->r_theta =r_leg_theta_calculate(&r_leg, 0, 1)-chassis_IMU_data->Pitch* 0.01745329252f;
-    ten_observe->r_dtheta =r_leg_theta_rate_calculate(&r_leg)-chassis_IMU_data->Gyro[0];
+    /* 与 chassis.c 的恢复阻尼、登阶目标共用同一次俯仰率换算。 */
+    ten_observe->l_theta = l_leg_theta_calculate(&l_leg, 0, 1) + ten_observe->phi;
+    ten_observe->l_dtheta = l_leg_theta_rate_calculate(&l_leg) + ten_observe->dphi;
+    ten_observe->r_theta = r_leg_theta_calculate(&r_leg, 0, 1) + ten_observe->phi;
+    ten_observe->r_dtheta = r_leg_theta_rate_calculate(&r_leg) + ten_observe->dphi;
 
 
     ten_observe->l_leg_length = l_leg_theta_calculate(&l_leg, 1, 0);
