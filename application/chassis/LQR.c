@@ -1,162 +1,158 @@
 #include "LQR.h"
+#include "grf_observer.h"
+#include "leso.h"
+#include "leso_tables.h"
+#include "chassis_recovery.h"
+#include "chassis.h"
+#include "general_def.h"
+#include "motor_def.h"
+#include <math.h>
 
-/* ===== 分腿长 K 矩阵组（2026-11-01）=====
+/* ===== 分腿长 K 矩阵组（2026-11-22 定版：sigma_th 0.12 + 原始 s/ds）=====
  * 由 lqr_v2/run_all.py 在 6 个腿长工作点生成（动力学互证通过），
  * 运行时按实测腿长分带硬切（仿南航金城分模式增益组思路）。
+ * 本版参数: sigma_th 0.30 -> 0.12, sigma_s 0.28 / sigma_ds 0.80 保持原值。
+ * 实测站立腿摆角手掰不回正（θ 恢复力矩 3.1 N·m 推不过承重髋静摩擦死区），
+ * θ 惩罚 ×5.4 后剪刀差收敛到肉眼难辨，前后移存在但幅度可接受、无明显抖动。
+ *
+ * 同日演进记录（实测后废弃，留档防重蹈）:
+ * - v2 (sigma_s 0.16/0.45): 治前后移加大 s/ds 惩罚。实测修正机体偏移时
+ *   抖动太厉害——强位置环在轮端摩擦死区上打粘滑极限环（攒力-突破-过冲）。
+ * - v3 (sigma_s 0.22/0.35): v2 与本版的折中。EP 实测 s 仍以 ~8mm/s 漂移
+ *   （6s 内 -0.244 -> -0.307），ds 波动 ±0.1 m/s，l_Tw 在 ±0.9 N·m 频繁换向。
+ * - 根因（EP 2026-11-22 晚实读）: 两腿 θ 静差 -3°/-6.3° 被承重髋静摩擦
+ *   锁死（Tp 恒定 -1.7~-3.1 N·m 推不动），Tw 行 θ 列把静差转成 -0.80 N·m
+ *   轮力矩常值，吃掉 Tw 的 s 项（0.287m×2.26=+0.65 N·m）。死区是饱和
+ *   非线性，K 增益路线已到头（增益 ×2.4 仅使锁死误差 14° -> 3.3°，力矩
+ *   始终 2~3 N·m）。后续方向: θ 通道抗饱和积分破死区（待评审），或
+ *   FRICTION_TANH_W0 0.15 -> 0.30 治抖（不治漂）。
  * 列序: s | ds | yaw | dyaw | lθ | ldθ | rθ | rdθ | φ | dφ
  * 行序: [0]=l_Tw [1]=r_Tw [2]=l_Tp [3]=r_Tp ; 控制律 T = -K(x-x_ref), rate = 1.0
  * 带宽 5cm, 中心即下标对应腿长; 切换带 1cm 迟滞防抖。 */
 float K_l015[4][10] =
 {
-    {   -1.858125f,   -1.957556f,   -0.947772f,   -0.419989f,   +4.051645f,   +0.739533f,   +2.600805f,   +0.499173f,   +1.719605f,   +0.326221f },
-    {   -1.858125f,   -1.957556f,   +0.947772f,   +0.419989f,   +2.600805f,   +0.499173f,   +4.051645f,   +0.739533f,   +1.719605f,   +0.326221f },
-    {   -3.540399f,   -3.247812f,   +3.051016f,   +1.261482f,  +10.764893f,   +1.507430f,   -2.706457f,   -0.007020f,  -21.130529f,   -1.163811f },
-    {   -3.540399f,   -3.247812f,   -3.051016f,   -1.261482f,   -2.706457f,   -0.007020f,  +10.764893f,   +1.507430f,  -21.130529f,   -1.163811f },
+    {   -1.770247f,   -2.289659f,   -0.982345f,   -0.432335f,   +6.286473f,   +0.865263f,   +3.057573f,   +0.571487f,   +2.152596f,   +0.373776f },
+    {   -1.770247f,   -2.289659f,   +0.982345f,   +0.432335f,   +3.057573f,   +0.571487f,   +6.286473f,   +0.865263f,   +2.152596f,   +0.373776f },
+    {   -4.431988f,   -5.176010f,   +2.765977f,   +1.163157f,  +24.032628f,   +2.146900f,   -6.760329f,   +0.127799f,  -20.170419f,   -1.004202f },
+    {   -4.431988f,   -5.176010f,   -2.765977f,   -1.163157f,   -6.760329f,   +0.127799f,  +24.032628f,   +2.146900f,  -20.170419f,   -1.004202f },
 };
 
 float K_l020[4][10] =
 {
-    {   -1.879732f,   -1.944187f,   -0.876064f,   -0.396307f,   +4.327518f,   +0.787216f,   +2.627961f,   +0.489962f,   +1.581431f,   +0.293759f },
-    {   -1.879732f,   -1.944187f,   +0.876064f,   +0.396307f,   +2.627961f,   +0.489962f,   +4.327518f,   +0.787216f,   +1.581431f,   +0.293759f },
-    {   -3.257336f,   -2.944467f,   +3.545646f,   +1.468227f,  +10.411521f,   +1.418366f,   -2.757384f,   +0.002968f,  -21.386865f,   -1.216920f },
-    {   -3.257336f,   -2.944467f,   -3.545646f,   -1.468227f,   -2.757384f,   +0.002968f,  +10.411521f,   +1.418366f,  -21.386865f,   -1.216920f },
+    {   -1.807534f,   -2.274538f,   -0.929929f,   -0.415729f,   +6.710076f,   +0.923138f,   +2.978887f,   +0.556586f,   +1.971606f,   +0.336006f },
+    {   -1.807534f,   -2.274538f,   +0.929929f,   +0.415729f,   +2.978887f,   +0.556586f,   +6.710076f,   +0.923138f,   +1.971606f,   +0.336006f },
+    {   -4.061508f,   -4.627250f,   +3.186889f,   +1.344404f,  +22.915269f,   +2.043637f,   -6.885131f,   +0.086183f,  -20.605545f,   -1.091127f },
+    {   -4.061508f,   -4.627250f,   -3.186889f,   -1.344404f,   -6.885131f,   +0.086183f,  +22.915269f,   +2.043637f,  -20.605545f,   -1.091127f },
 };
 
 float K_l025[4][10] =
 {
-    {   -1.899012f,   -1.938758f,   -0.800944f,   -0.369964f,   +4.582753f,   +0.836520f,   +2.664644f,   +0.488131f,   +1.446057f,   +0.264549f },
-    {   -1.899012f,   -1.938758f,   +0.800944f,   +0.369964f,   +2.664644f,   +0.488131f,   +4.582753f,   +0.836520f,   +1.446057f,   +0.264549f },
-    {   -2.979504f,   -2.666348f,   +3.964128f,   +1.652867f,  +10.051358f,   +1.326942f,   -2.829269f,   +0.021498f,  -21.614540f,   -1.261473f },
-    {   -2.979504f,   -2.666348f,   -3.964128f,   -1.652867f,   -2.829269f,   +0.021498f,  +10.051358f,   +1.326942f,  -21.614540f,   -1.261473f },
+    {   -1.840169f,   -2.266951f,   -0.874086f,   -0.397008f,   +7.096275f,   +0.983856f,   +2.916642f,   +0.548612f,   +1.795397f,   +0.302012f },
+    {   -1.840169f,   -2.266951f,   +0.874086f,   +0.397008f,   +2.916642f,   +0.548612f,   +7.096275f,   +0.983856f,   +1.795397f,   +0.302012f },
+    {   -3.700046f,   -4.135066f,   +3.560076f,   +1.511289f,  +21.772703f,   +1.938653f,   -6.980675f,   +0.060110f,  -20.985109f,   -1.162482f },
+    {   -3.700046f,   -4.135066f,   -3.560076f,   -1.511289f,   -6.980675f,   +0.060110f,  +21.772703f,   +1.938653f,  -20.985109f,   -1.162482f },
 };
 
 float K_l030[4][10] =
 {
-    {   -1.915674f,   -1.940664f,   -0.725556f,   -0.342231f,   +4.818297f,   +0.888503f,   +2.709488f,   +0.494015f,   +1.317706f,   +0.239200f },
-    {   -1.915674f,   -1.940664f,   +0.725556f,   +0.342231f,   +2.709488f,   +0.494015f,   +4.818297f,   +0.888503f,   +1.317706f,   +0.239200f },
-    {   -2.715748f,   -2.415919f,   +4.310990f,   +1.812488f,   +9.697371f,   +1.234845f,   -2.915019f,   +0.048127f,  -21.809681f,   -1.297665f },
-    {   -2.715748f,   -2.415919f,   -4.310990f,   -1.812488f,   -2.915019f,   +0.048127f,   +9.697371f,   +1.234845f,  -21.809681f,   -1.297665f },
+    {   -1.867811f,   -2.266134f,   -0.817249f,   -0.377104f,   +7.443020f,   +1.048204f,   +2.871858f,   +0.548288f,   +1.629578f,   +0.272513f },
+    {   -1.867811f,   -2.266134f,   +0.817249f,   +0.377104f,   +2.871858f,   +0.548288f,   +7.443020f,   +1.048204f,   +1.629578f,   +0.272513f },
+    {   -3.359378f,   -3.701292f,   +3.882798f,   +1.659932f,  +20.649700f,   +1.833112f,   -7.047097f,   +0.050009f,  -21.304674f,   -1.219316f },
+    {   -3.359378f,   -3.701292f,   -3.882798f,   -1.659932f,   -7.047097f,   +0.050009f,  +20.649700f,   +1.833112f,  -21.304674f,   -1.219316f },
 };
 
 float K_l035[4][10] =
 {
-    {   -1.929681f,   -1.947715f,   -0.651879f,   -0.313993f,   +5.036852f,   +0.942703f,   +2.761082f,   +0.506609f,   +1.199356f,   +0.217371f },
-    {   -1.929681f,   -1.947715f,   +0.651879f,   +0.313993f,   +2.761082f,   +0.506609f,   +5.036852f,   +0.942703f,   +1.199356f,   +0.217371f },
-    {   -2.472314f,   -2.193167f,   +4.595085f,   +1.946783f,   +9.363530f,   +1.142470f,   -3.008866f,   +0.082049f,  -21.972217f,   -1.326697f },
-    {   -2.472314f,   -2.193167f,   -4.595085f,   -1.946783f,   -3.008866f,   +0.082049f,   +9.363530f,   +1.142470f,  -21.972217f,   -1.326697f },
+    {   -1.890670f,   -2.269704f,   -0.761075f,   -0.356646f,   +7.752989f,   +1.115251f,   +2.843503f,   +0.554704f,   +1.477477f,   +0.247100f },
+    {   -1.890670f,   -2.269704f,   +0.761075f,   +0.356646f,   +2.843503f,   +0.554704f,   +7.752989f,   +1.115251f,   +1.477477f,   +0.247100f },
+    {   -3.046543f,   -3.321985f,   +4.158206f,   +1.789076f,  +19.580502f,   +1.726348f,   -7.087344f,   +0.054656f,  -21.567089f,   -1.264193f },
+    {   -3.046543f,   -3.321985f,   -4.158206f,   -1.789076f,   -7.087344f,   +0.054656f,  +19.580502f,   +1.726348f,  -21.567089f,   -1.264193f },
 };
 
 float K_l040[4][10] =
 {
-    {   -1.941253f,   -1.958194f,   -0.580999f,   -0.285884f,   +5.241375f,   +0.998537f,   +2.817996f,   +0.524844f,   +1.092261f,   +0.198566f },
-    {   -1.941253f,   -1.958194f,   +0.580999f,   +0.285884f,   +2.817996f,   +0.524844f,   +5.241375f,   +0.998537f,   +1.092261f,   +0.198566f },
-    {   -2.251874f,   -1.996568f,   +4.826153f,   +2.056464f,   +9.058038f,   +1.049632f,   -3.106652f,   +0.122766f,  -22.105216f,   -1.349900f },
-    {   -2.251874f,   -1.996568f,   -4.826153f,   -2.056464f,   -3.106652f,   +0.122766f,   +9.058038f,   +1.049632f,  -22.105216f,   -1.349900f },
+    {   -1.909305f,   -2.275952f,   -0.706615f,   -0.336084f,   +8.030625f,   +1.184029f,   +2.829842f,   +0.566852f,   +1.340325f,   +0.225194f },
+    {   -1.909305f,   -2.275952f,   +0.706615f,   +0.336084f,   +2.829842f,   +0.566852f,   +8.030625f,   +1.184029f,   +1.340325f,   +0.225194f },
+    {   -2.764212f,   -2.991667f,   +4.391573f,   +1.898521f,  +18.585406f,   +1.617569f,   -7.106478f,   +0.072861f,  -21.779387f,   -1.299606f },
+    {   -2.764212f,   -2.991667f,   -4.391573f,   -1.898521f,   -7.106478f,   +0.072861f,  +18.585406f,   +1.617569f,  -21.779387f,   -1.299606f },
 };
 
 /* ===== 分带选择: 实测腿长 -> K 组, 1cm 迟滞防抖 =====
  * 带 k 中心 = 0.15 + 0.05k, 相邻带边界 = 0.175 + 0.05k。
  * 上电默认 0.30 带; 恢复流程从低腿长(折叠≈0.11)起步时, 首几次调用会逐带降到 l015。 */
 static float (*const K_sets[6])[10] = { K_l015, K_l020, K_l025, K_l030, K_l035, K_l040 };
-static uint8_t lqr_k_band = 3;      /* ep 可读: 当前 K 组下标 0..5 */
-static uint8_t lqr_air = 0;         /* 悬空降维标志, 由 chassis 经 LQR_SetAir 同步 */
+/* 【2026-12-04】提为 volatile 供 ep 直读: 起立升腿跨 0.15/0.20/0.25 三个带,
+ * 换带即换 LESO 的 Ae/Be/L 表, 是 d̂ 跳变的触发点, 必须能看到它什么时候换。 */
+volatile uint8_t lqr_k_band = 3;    /* ep 可读: 当前 K/LESO 表下标 0..5 */
 
 float rate = 1.0f;
 
-/* ===== 位置误差死区（2026-11-07）=====
- * 车静止时以 4s 周期来回滑 ±80mm。分块统计实测:
- *   Δs -83.7mm 时 Tw 均值仅 -0.083 N·m; 0.04 N·m 就能让这台 12kg 的车以
- *   0.02 m/s 匀速滑行 -> 地面滚动阻力极小。
- * 静态平衡的严格解(重心偏载 e=8mm, 腿长 L=0.3m, 车重 W=117N):
- *   整体重心必须落在轮轴正上方; 腿倾斜 θ 使髋关节相对轮轴偏移 L·sinθ,
- *   正好把这个偏移"搬"回来: L·sinθ = e => θ = 1.53°
- *   此时髋关节需顶住 Tp = W·e = 0.94 N·m, 而轮力矩 Tw = 0。
- *   => "腿歪 1.5° + 髆出 0.94 + 轮子不动" 是存在的物理最优解。
- * 死区内误差不纠正 -> 轮子停止微调 -> 车真正静止。
- * 实现用"间隙型"而非硬置零: 超出死区的部分才参与控制, 边界连续。
- * 调参: 车还在来回蹭 -> 加大; 车明显偏离原点不回来 -> 减小
- *       出现缓慢单向爬行 -> 先减小, 仍爬则把位置积分 s_ki 设 0。
- * 注意: 速度阻尼 ds 项不受死区影响, 车滑到边界外仍会被速度项剥住。 */
-volatile float lqr_s_deadband = 0.020f;   /* m, 0 = 关闭死区(恢复原行为) */
+/* 悬空摆矩行仅用本侧世界系摆角、角速度。原地面 K 的角增益约 10，
+ * 11-15 提车时曾推不过髋静摩擦。用原悬空 PD 的 30/2 和 8 N·m
+ * 限幅作为首版状态反馈初值，保持双侧提车的回正强度（切换效果待实测）。 */
+volatile float air_kp_theta = 30.0f; /* N·m/rad */
+volatile float air_kd_theta = 2.0f;  /* N·m·s/rad */
+volatile float air_tp_max = 8.0f;    /* N·m */
 
-/* ===== 摆角通道增益倍数（2026-11-05）=====
- * 只放大 Tp 行(l_Tp|r_Tp)的 lθ|ldθ|rθ|rdθ 四列, Tw 行保持原 K。
- * 限定原因: Tw 行的 θ 列系数最大, 若一并放大, 腿一歪轮子会更凶地跑。
- * 1.0 = 原 K; 1.5~2.5 = 摆角被压得更狠; 0 = 完全断掉摆角反馈(危险, 仅调试)。
- * 2026-11-07: 试过 2.0, 起立阶段髆电机甲过头 -> 回退为 1.0。 */
-volatile float lqr_theta_gain_scale = 1.0f;
+/* ===== LESO 14 维扩张观测器（2026-11-25 接入）=====
+ * 离线设计 lqr_v2/leso14_calc.py: 读 run_all.py 6 腿长模型 → 扩 4 维扰动
+ * (d_lTw/d_rTw/d_lTp/d_rTp) → place (状态极点 0.4×eig(Ad), 扰动极点 0.985)。
+ * 生成脚本同时输出离线仿真报告。
+ * 补偿仅输出端 u = u_LQR − d̂; LQR 量测不动; u_real 喂上一拍实际输出。
+ * 护栏: enable=0 只观测不补偿; 非 wheel_block_mask==0 时账目作废重置。 */
+/* 【2026-12-05 恢复启用】轴向问题已定位并修正（R 板装反 90°），
+ * LESO 过补偿的怀疑不再成立，写回 1.0f 恢复补偿。
+ * 若再次出现"越补越晃"，先降到 leso_comp_gain=0.3 再排查。 */
+volatile float leso_enable = 1.0f;   /* 补偿生效开关 */
+volatile float leso_d_max = 6.0f;    /* d̂ 限幅 N·m */
+volatile float leso_comp_gain = 0.6f; /* 补偿增益 0~1: 0.3 试探方向, 稳定后逐步加大 */
 
-/* ===== 【2026-11-14】Tw 行摆角列保留比例（专治「蹲下时车后退」）=====
- * 现象(205142 实测): 蹲 100mm 车退 152mm, 到位后仍以 -0.2m/s 持续后退 800ms。
- * 机理:
- *   l_theta_target 恒为 0, 但实测 lθ 站立 +0.092、蹲底一路漂到 -0.12。
- *   Tw 行对 lθ 的增益 K[0][4]=+4.05, 于是这一项贡献:
- *       开始 lθ=+0.09 -> l_Tw = -0.365 N·m (前进, 刹车方向)
- *       结束 lθ=-0.12 -> l_Tw = +0.486 N·m (后退, 推车方向)
- *   单这一项就变化 0.85 N·m, 而 LQR 自己的 ds 项只出 0.39 N·m ——
- *   刹车力被完全吃掉, 稳态只能停在一个持续后退速度上。
- * 治法: 蹲下期把 Tw 行(l_Tw|r_Tw)的 lθ/ldθ/rθ/rdθ 四列置 0。
- *   Tp 行的腿角反馈【完全保留】, 腿的姿态照旧受控, 只是轮子不再因为
- *   腿长变化引起的腿角被动漂移而凭空出力。
- * 默认 1.0 = 原行为; 由 chassis 在 JP_SQUAT 期间写小值。 */
-volatile float lqr_tw_theta_gain_scale = 1.0f;
+/* ep 验证镜像: 4 路 d̂ 与关键残差 */
+volatile float leso_dhat_l_tw, leso_dhat_r_tw, leso_dhat_l_tp, leso_dhat_r_tp;
+volatile float leso_e_s, leso_e_lth, leso_e_rth, leso_e_phi;
+/* 【2026-12-04】实际生效的补偿系数 = leso_enable 与三个门限的乘积。
+ * 起立 S1~S4 恒 0, S5(PRS_DONE) 才等于 leso_enable; ep 读它可确认"这一拍到底补没补"。 */
+volatile float leso_les_gain;
 
-/* ===== 【2026-11-16】Tp 行 φ|dφ 列缩放（专治“机身与摆角打架”）=====
- * 现象(稳态实测 13:29:00.632): 右腿歪 -6.6°, LQR 本想拉回 (rθ 项 +1.161),
- *   但机身仰了 -2.35°, φ 项立刻给 -0.888 (K[3][8]=-21.6), 抵消 77%,
- *   净拉力只剩 +0.273, 而右腿要对抗支持力 1.80 -> 回不来。
- * 更糟的是形成死结: Tp 共模(-0.542) 撬歪机身 -> 机身歪又产出 -0.888 的 Tp
- *   -> 继续撬机身。自激。
- * 根源: K[2][8]=K[3][8]=-21.6 把“扶正机身”的主力交给了髆电机,
- *   而 Tw 行 φ 列只有 +1.45 (差 15 倍) —— 可物理上轮子才是改 φ 的正确执行器。
- * 治法: 不重算 K (扫描证明重算会让 K[2][4] 从 9.7 掉到 1.3~3.3, 腿变软,
- *   死区从 11.8° 涨到 34~86°, 问题反而变重), 而是分时缩放:
- *   站立/行驶  = 1.0 (原 K, 腿硬, 能抗支持力负刚度)
- *   PUSH 240ms = jump_push_tp_phi_scale (腿专心伸直, 接受机身歪几度)
- * 与 lqr_tw_theta_gain_scale 同构, 只在 K 外面乘系数, K 矩阵本身不动。 */
-volatile float lqr_tp_phi_scale = 1.0f;
+static leso_t leso_state;
 
-/* ===== 悬空姿态通道增益（2026-11-11 夜）=====
- * 现象: 跳跃升空后机身自由前俯, 落地被 LQR 用轮子硬怼 -> 前冲过头 -> 后倒。
- * 数值根因(以 K_l020 为例, Tp 行):
- *   观测定义: phi = -Pitch; l_theta = β_body - Pitch = β_body + phi  【世界系】
- *   所以 Tp 行里 φ 的总增益 = K[2][4]+K[2][6]+K[2][8]
- *                          = 23.242 - 6.558 - 20.488 = -3.80 N·m/rad
- *   K[2][8]=-20.49 本来是【解耦项】(把混进 θ 的 φ 减掉, 让 Tp 只管 β),
- *   结果把 φ 的权限也一起减掉了 —— 地面上 φ 归轮子管, 但悬空 Tw 被清零,
- *   φ 没有任何执行器, Tp 这边又把 φ 增益抵消 -> 实测空中俯仰完全没人管。
- * 改法: 悬空时把 x[4]/x[6]/x[5]/x[7] 换成机身系摆角 β_body = θ - φ,
- *   φ 就不再被抵消, K[2][8] 全额生效 -> Tp 获得真正的俯仰反作用力矩。
- * 本参数同时充当【新旧行为总开关】: 0 = 整段跳过(数学上完全等于旧行为),
- *   +1.0 = 新逻辑 + 设计增益, -1.0 = 反极性。 */
-volatile float lqr_air_att_gain = 1.0f;
+/* 表指针: 下标与 lqr_k_band 同带同切 */
+static const float (*const leso_ae_sets[6])[14] = {
+    leso_Ae_l015, leso_Ae_l020, leso_Ae_l025, leso_Ae_l030, leso_Ae_l035, leso_Ae_l040};
+static const float (*const leso_be_sets[6])[4] = {
+    leso_Be_l015, leso_Be_l020, leso_Be_l025, leso_Be_l030, leso_Be_l035, leso_Be_l040};
+static const float (*const leso_l_sets[6])[10] = {
+    leso_L_l015, leso_L_l020, leso_L_l025, leso_L_l030, leso_L_l035, leso_L_l040};
 
-/* ===== 【2026-11-20】地面解耦 =====
- * 问题: l_theta 是世界系腿角 = β_body + phi, 所以机身一歪 x[4]/x[6] 就跟着变,
- *   K[2][4]=+9.70 把它当成“腿摆了”去处理, 和 x[8]=phi 通道重复计算。
- *   K[2][8]=-21.81 原本的任务就是【抵消】这份重复(解耦项), 所以三个一起变时
- *   net φ 增益 = 9.70 - 2.92 - 21.81 = -15.03 (纠正, 正常)。
- *   但 jump_push_tp_phi_scale=0.30 把解耦项砍到 30% 后:
- *   net φ 增益 = 9.70 - 2.92 - 6.54 = +0.24 —— 符号翻转, phi 彻底没人管,
- *   实测 PUSH 240ms 机身后仰 3.6°(2026-11-19 20:26: phi -0.131 -> -0.194)。
- * 改法: 把 phi 从 x[4]/x[6] 里直接扣掉(和悬空 lqr_air_att_gain 同一思路),
- *   扣完 x[4] 只剩 β_body → K[2][4] 只管“腿相对机身摆了没”,
- *   x[8] 保持 phi 全额 → K[2][8] 变成真正的俯仰控制器(-21.81)。
- *   注意: 解耦后 net φ 增益变成 -21.81 (比原来强 45%), 因为解耦前
- *   K[2][4]/K[2][6] 部分抵消了它。默认 1.0 先试, 若俯仰振荡降到 0.6~0.7。
- * 相位由 chassis 按 jump_ph 设: SQUAT/PUSH/LAND 开, 其他相位保持 0(原行为)。 */
-volatile float lqr_gnd_decouple = 0.0f;
-
-void LQR_SetAir(uint8_t air)
+float LQR_PositionError(float error, float deadband)
 {
-    lqr_air = air ? 1u : 0u;
+    if (fabsf(error) <= deadband)
+        return 0.0f;
+    return error - copysignf(deadband, error);
 }
 
-void LQR_calc(ten_balance_observation *observe, ten_balance_target *balance_targets, four_control_data *control_datas)
+void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *balance_targets,
+              const ten_balance_target *step_targets, uint8_t wheel_block_mask,
+              uint8_t step_leg_mask, const LQR_FeedbackOptions_s *options,
+              four_control_data *control_datas)
 {
+    /* x[10] = 10 维状态误差向量, 顺序必须与 K 表列序严格一致:
+     *   x[0]=s     位移误差 m         x[1]=ds    速度误差 m/s
+     *   x[2]=yaw   航向误差 rad       x[3]=dyaw  航向角速度误差 rad/s
+     *   x[4]=lθ    左腿与竖直夹角误差 rad   x[5]=ldθ 左腿角速度误差 rad/s
+     *   x[6]=rθ    右腿与竖直夹角误差 rad   x[7]=rdθ 右腿角速度误差 rad/s
+     *   x[8]=φ     机身 pitch 误差 rad x[9]=dφ    机身 pitch 角速度误差 rad/s
+     * u[4] = 4 维控制量: u[0]=lTw 左轮力矩, u[1]=rTw 右轮力矩,
+     *                     u[2]=lTp 左髆摆矩, u[3]=rTp 右髆摆矩。单位 N·m。
+     * 注意: u 算出来是"模型正方向"力矩, 写回 control_datas 时要取负号,
+     *       因为本车电机安装方向与模型正方向相反(见函数末尾赋值)。 */
     float x[10];
     float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    /* L_avg  = 双腿实测腿长平均值 m, 用来选 K 表工作点
+     * lqr_k_band = K 表下标 0~5(对应腿长 0.15/0.20/0.25/0.30/0.35/0.40 m)
+     *   带间留 ±0.01 m 迟滞, 防止腿长在带上界抖动时 K 表来回切。
+     * K = 当前工作点的增益矩阵指针, 形状 [4][10]: 4 路输出 × 10 维状态。 */
     /* 双腿实测平均腿长选带(双腿由恢复/平衡保持一致, 单腿卡住时取平均仍是合理工作点) */
     float L_avg = 0.5f * (observe->l_leg_length + observe->r_leg_length);
     while (lqr_k_band < 5 &&
@@ -167,14 +163,13 @@ void LQR_calc(ten_balance_observation *observe, ten_balance_target *balance_targ
         lqr_k_band--;
     float (*K)[10] = K_sets[lqr_k_band];
 
-    /* 位置误差过死区(间隙型): 死区内不出力 -> 轮子停止微调 -> 车可真正静止。
-     * 详见文件头 lqr_s_deadband 说明。只削 s, 不动 ds。 */
-    float es_ = observe->s - balance_targets->s_target;
-    if (fabsf(es_) <= lqr_s_deadband)
-        es_ = 0.0f;
-    else
-        es_ -= (es_ > 0.0f) ? lqr_s_deadband : -lqr_s_deadband;
-    x[0] = es_;
+    /* ===== 拼状态误差向量 x = 实测 − 目标 =====
+     * balance_targets 是平衡/行驶目标; observe 是观测值。
+     * x[0] 先过一个带状死区(deadband): 位置环对几毫米的静差不过度反应,
+     *      免得轮子为了抹平零漂一直磨地。 */
+
+    x[0] = LQR_PositionError(observe->s - balance_targets->s_target,
+                             options->position_deadband);
     x[1] = observe->ds - balance_targets->ds_target;
     x[2] = observe->yaw - balance_targets->yaw_target;
     x[3] = observe->dyaw - balance_targets->dyaw_target;
@@ -185,61 +180,114 @@ void LQR_calc(ten_balance_observation *observe, ten_balance_target *balance_targ
     x[8] = observe->phi - balance_targets->phi_target;
     x[9] = observe->dphi - balance_targets->dphi_target;
 
-    /* ===== 悬空姿态解耦（2026-11-11 夜, 详见 lqr_air_att_gain 注释）=====
-     * 地面态完全不动。gain==0 -> 整段跳过, x[] 全保持原值。 */
-    if (lqr_air && fabsf(lqr_air_att_gain) > 1e-6f)
-    {
-        float phi_air  = x[8];
-        float dphi_air = x[9];
-        x[4] -= phi_air;    /* β_body_L */
-        x[6] -= phi_air;    /* β_body_R */
-        x[5] -= dphi_air;
-        x[7] -= dphi_air;
-        x[8] = phi_air  * lqr_air_att_gain;
-        x[9] = dphi_air * lqr_air_att_gain;
-    }
-    /* ===== 【2026-11-20】地面解耦（详见 lqr_gnd_decouple 注释）
-     * 与悬空不同的是: 没碰 x[8]/x[9] —— phi 保持原值全额进 K[2][8],
-     * 只是不让它再通过 x[4]/x[6] 重复计一遍。 */
-    else if (lqr_gnd_decouple > 1e-6f)
-    {
-        float k_dec   = lqr_gnd_decouple;
-        float phi_gnd = x[8] * k_dec;
-        float dphi_gnd = x[9] * k_dec;
-        x[4] -= phi_gnd;    /* β_body_L */
-        x[6] -= phi_gnd;    /* β_body_R */
-        x[5] -= dphi_gnd;
-        x[7] -= dphi_gnd;
-    }
-
+    /* 单侧空转也会污染平均里程和差动航向，支撑侧暂只用腿与机身姿态反馈。 */
+    const int first_col = wheel_block_mask ? 4 : 0;
     for (int i = 0; i < 4; i++)
     {
-        /* 手册第九章/§10.3 悬空降维: K 矩阵轮相关值清零
-         * Tw 行[0][1] 整行清零(轮毂力矩直接清零, 止悬空疯转);
-         * Tp 行[2][3] 跳过 s|ds|yaw|dyaw 四列(轮里程计派生量, 悬空时为垃圾),
-         * 保留 φ|dφ|lθ|ldθ|rθ|rdθ → 腿被 LQR 主动锁在目标位。
-         * φ 通道留否待实车判别: 悬空轻推俯仰, 衰减回位=留, 互激发散=改 j 起 8。 */
-        if (lqr_air && i < 2)
-            continue;                                   /* Tw = 0 */
-        for (int j = (lqr_air && i >= 2) ? 4 : 0; j < 10; j++)
+        const uint8_t side = (i % 2 == 0) ? GRF_AIR_LEFT : GRF_AIR_RIGHT;
+        if (wheel_block_mask & side)
         {
-            /* 列 4~7 = lθ|ldθ|rθ|rdθ 摆角通道；
-             * Tp 行(i>=2) 用 lqr_theta_gain_scale 放大,
-             * Tw 行(i<2)  用 lqr_tw_theta_gain_scale 抑制(蹲下期置 0,
-             *   防腿长变化引起的腿角漂移凭空产生轮力矩把车推走)。 */
-            float g;
-            if (j >= 4 && j <= 7)
-                g = (i >= 2) ? lqr_theta_gain_scale : lqr_tw_theta_gain_scale;
-            else if (j >= 8 && i >= 2)
-                g = lqr_tp_phi_scale;   /* Tp 行 φ|dφ 缩放, PUSH 期放松对机身的执着 */
-            else
-                g = 1.0f;
-            u[i] += rate * g * K[i][j] * x[j];
+            if (i >= 2)
+            {
+                /* 摆动侧走专用参考，普通空侧仍以世界系竖直为目标。 */
+                float theta = (i == 2) ? observe->l_theta : observe->r_theta;
+                float dtheta = (i == 2) ? observe->l_dtheta : observe->r_dtheta;
+                if (step_leg_mask & side)
+                {
+                    theta -= (i == 2) ? step_targets->l_theta_target : step_targets->r_theta_target;
+                    dtheta -= (i == 2) ? step_targets->l_dtheta_target : step_targets->r_dtheta_target;
+                }
+                theta -= 2.0f * PI * roundf(theta / (2.0f * PI));
+                u[i] = air_kp_theta * theta + air_kd_theta * dtheta;
+                const float tp_max = air_tp_max;
+                LIMIT_MIN_MAX(u[i], -tp_max, tp_max);
+            }
+            continue; /* 空侧 Tw 保持零，Tp 走悬空增益行 */
+        }
+
+        for (int j = first_col; j < 10; j++)
+        {
+            float scale = 1.0f;
+            if (i < 2 && j >= 4 && j < 8)
+                scale = options->wheel_theta_scale;
+            else if (i >= 2 && j >= 8)
+                scale = options->hip_pitch_scale;
+            u[i] += rate * K[i][j] * x[j] * scale;
         }
     }
 
-    control_datas->l_Tw = -u[0];
-    control_datas->r_Tw = -u[1];
-    control_datas->l_Tp = -u[2];
-    control_datas->r_Tp = -u[3];
+    /* ===== LESO 14 维: 仅"LQR 完整接管"时更新+补偿 =====
+     * 基准 = prone_rec_state==PRS_DONE(常规控制): 起立 S0~S5/QUICK/FLIP 期间
+     * 输出被状态机覆盖/钳位/斜坡, u_real 与实际作用不符, 账作废;
+     * park 收腿只改腿长目标(LQR 仍完整接管)、jump 离地由 GRF mask 切 air
+     * 作废账目+落地重置, 两者均不需 gate。 */
+    if (wheel_block_mask == 0 && prone_rec_state == PRS_DONE)
+    {
+        /* y[LESO_N=10] = 观测向量, 喂给观测器的【实测状态】。
+         * 顺序必须与 Ae/Be/L 表的列序一致(s|ds|yaw|dyaw|lθ|ldθ|rθ|rdθ|φ|dφ)。
+         * 注意: y[0] 和 y[1] 取的是 observe->s / observe->ds,
+         *       而这两个值在 balance.c 里可能已被 state_comp 腿摆补偿改写过, */
+        const float y[LESO_N] = {
+            observe->s, observe->ds, observe->yaw, observe->dyaw,
+            observe->l_theta, observe->l_dtheta,
+            observe->r_theta, observe->r_dtheta,
+            observe->phi, observe->dphi};
+
+        /* u_real[LESO_M=4] = 上一拍【实际真正作用到机器人上】的 4 路力矩。
+         * 必须是实际值而不是本拍算出来的指令值 —— 观测器靠"模型预测 vs 实测"的
+         * 差额来反推扰动, u 给错就等于往账本里记错账。
+         * 顺序与 Be 表列序一致: lTw | rTw | lTp | rTp。 */
+        const float u_real[LESO_M] = {
+            chassis_dbg.Tw_cmd[0], chassis_dbg.Tw_cmd[1],       /* 轮实际指令(含摩擦前馈) */
+            -(chassis_dbg.joint_T_cmd[2] + chassis_dbg.joint_T_cmd[3]), /* 左侧 VMC 输出镜像取负，取反还原模型摆矩 */
+            chassis_dbg.joint_T_cmd[0] + chassis_dbg.joint_T_cmd[1]};  /* 右髋等效 Tp */
+
+        /* leso_update = 跑一拍观测器: x̂⁺ = Ae·x̂ + Be·u + L·(y − x̂[0:10])
+         * 传的是当前腿长对应的那张表(与 lqr_k_band 同带同切)。 */
+        leso_update(&leso_state, y, u_real, leso_ae_sets[lqr_k_band],
+                    leso_be_sets[lqr_k_band], leso_l_sets[lqr_k_band], leso_d_max);
+
+        /* xe[10..13] = d̂ 四路扰动估计(单位 N·m), 就是 LESO 唯一的产出:
+         *   xe[10] = d̂_lTw  左轮摩擦/死区等未建模阻力
+         *   xe[11] = d̂_rTw  右轮
+         *   xe[12] = d̂_lTp  左髋
+         *   xe[13] = d̂_rTp  右髋
+         * 下面 4 行只是把它们搬出来给 EP 面板看。 */
+        leso_dhat_l_tw = leso_state.xe[10];
+        leso_dhat_r_tw = leso_state.xe[11];
+        leso_dhat_l_tp = leso_state.xe[12];
+        leso_dhat_r_tp = leso_state.xe[13];
+
+        /* leso_e_s / _lth / _rth / _phi = 一步预测残差 y − x̂(实测 − 估计)。
+         * 因为 10 个状态全部实测(Ce=[I 0]), 这些残差会被 L 快速拉回 0,
+         * 所以它们只能看【瞬态】, 不能用它们判断"坐标对不对"。 */
+        leso_e_s   = y[0] - leso_state.xe[0];
+        leso_e_lth = y[4] - leso_state.xe[4];
+        leso_e_rth = y[6] - leso_state.xe[6];
+        leso_e_phi = y[8] - leso_state.xe[8];
+    }
+    else
+    {
+        leso_state.inited = 0u;   /* 非完整接管期: 账目作废, 下次重新对齐 */
+    }
+
+    /* les_gain = 补偿开关系数: 1×leso_enable 生效, 0 = 只观测不补偿。
+     * 三个条件同时成立才给 1: 无轮子空转 / 常规控制 / 观测器已初始化。 */
+    const float les_gain = (wheel_block_mask == 0 && prone_rec_state == PRS_DONE &&
+                            leso_state.inited) ? leso_enable : 0.0f;
+    leso_les_gain = les_gain;   /* ep 镜像: 本拍补偿是否生效(0 = 只观测不补偿) */
+
+    /* les_d[4] = 取扰动估计的局部副本, 顺序同上 lTw|rTw|lTp|rTp */
+    const float les_d[4] = {leso_state.xe[10], leso_state.xe[11],
+                            leso_state.xe[12], leso_state.xe[13]};
+
+    /* 最终输出 = LQR 反馈(−u) 再减去扰动补偿。
+     * 减号理由: d̂ 记的是"额外阻力", 要抵消它就得反向补同样大小。
+     * leso_comp_gain(默认 0.6) = 只补 60%, 留 40% 余量防观测器自己震荡。
+     * control_datas->*_Tw / *_Tp 是真正下发给电机的力矩。 */
+    control_datas->l_Tw = -u[0] - les_d[0] * les_gain * leso_comp_gain;
+    control_datas->r_Tw = -u[1] - les_d[1] * les_gain * leso_comp_gain;
+    control_datas->l_Tp = -u[2] - les_d[2] * les_gain * leso_comp_gain;
+    control_datas->r_Tp = -u[3] - les_d[3] * les_gain * leso_comp_gain;
+
 }

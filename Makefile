@@ -120,6 +120,7 @@ bsp/flash/bsp_flash.c \
 bsp/bsp_tools.c \
 modules/algorithm/controller.c \
 modules/algorithm/kalman_filter.c \
+modules/algorithm/leso.c \
 modules/algorithm/QuaternionEKF.c \
 modules/algorithm/crc8.c \
 modules/algorithm/crc16.c \
@@ -147,6 +148,7 @@ modules/referee/rm_referee.c \
 modules/referee/referee_UI.c \
 modules/referee/referee_task.c \
 modules/remote/remote_control.c \
+modules/remote/vt_link.c \
 modules/super_cap/super_cap.c \
 modules/can_comm/can_comm.c \
 modules/message_center/message_center.c \
@@ -154,9 +156,20 @@ modules/daemon/daemon.c \
 modules/alarm/buzzer.c \
 application/gimbal/gimbal.c \
 application/chassis/chassis.c \
+application/chassis/chassis_friction.c \
+application/chassis/chassis_utils.c \
+application/chassis/chassis_step_leg.c \
+application/chassis/chassis_recovery.c \
+application/chassis/chassis_park.c \
 application/chassis/LQR.c \
+application/chassis/leso_tables.c \
+application/chassis/grf_observer.c \
+application/chassis/step_collision.c \
 application/chassis/VMC.c \
 application/chassis/balance.c \
+application/chassis/chassis_slip.c \
+application/chassis/chassis_state.c \
+application/chassis/chassis_jump.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/robot.c \

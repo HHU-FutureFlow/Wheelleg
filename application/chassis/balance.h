@@ -7,24 +7,14 @@
 
 
 
-//零点标定（2026-10-28 新标定，标定结果.docx）：
-//α = 大腿电机读数 - 大腿居中(竖直)零点：右 0.62886 / 左 3.49184（固件坐标，左腿已取反）
-//β = -(两编码器差值) + 腿最长姿态偏置：右 1.57548 / 左 6.60945
-//  （腿最长 = 轮心位于髋正下方；对称位形 β = -2α，由旧标定数据验证到 0.01 rad）
+// α 以大腿朝车身正下方为零，β 由前后关节读数差求得。左侧编码器先取反。
+// 具体偏置及标定依据见 balance.c 的左右腿解算函数。
 
 
 #define R_LEG_A (0.21f)
 #define R_LEG_B (0.25f)
 #define R_HALF_WHEEL_BASE (0.06f)
 #define R_REDUCTION_RATIO (15.8f)
-
-/* 【2026-11-20】腿长/腿张角保护总开关。
- * 0 = 不启用(自起/站立/行驶 完全保持旧行为)
- * 1 = 启用(仅跳跃状态机 JP_* 非 IDLE 时由 chassis 置 1)
- * 隔离理由: 初版无条件启用硬限位 [0.136, 0.455], 正好卡在
- *   趴地腿形(伸直 0.46 / 折叠 0.1356)的边缘, 把两腿读数钉死 -> 自起卡死。
- * 现在只在跳跃时管, 不污染任何通用路径。 */
-extern volatile uint8_t leg_guard_en;
 
 
 
@@ -126,6 +116,8 @@ typedef struct {
 
 float r_leg_theta_calculate(r_leg_Resolve *r_leg,int r_L,int r_theta);
 void BalanceObserve(ten_balance_observation *ten_observe);
+/* 零力/停放冻结：chassis.c 在零力早退前置 1，使 ten_observe->s/ds 保持原值。 */
+extern volatile uint8_t balance_observe_freeze;
 void  r_Alpha_beta_calculate(float r_motor_big_leg,float r_motor_small_leg,float r_motor_big_speed,float r_motor_small_speed,r_leg_Resolve *r_leg);
 float r_leg_theta_rate_calculate(r_leg_Resolve *r_leg);
 void r_wheel_control(float r_wheel_angle,float r_wheel_w,r_Wheel_data *r_wheel);

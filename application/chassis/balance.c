@@ -1,5 +1,7 @@
 #include "balance.h"
 #include "chassis.h"
+#include "chassis_slip.h"
+#include "chassis_state.h"
 #include "math.h"
 
 /* 把角度归一化到 [lo, lo+2π)。
@@ -11,10 +13,31 @@ static float wrap_angle(float a, float lo)
 }
 /* β 的物理范围：两根大腿夹角，0(并拢) ~ π(拉直)，窗口取 [-π/2, 3π/2) 两边各留 90° 余量 */
 #define BETA_WRAP_LO (-0.5f * PI)
+#define BETA_MIN_EXTENSION 1.0e-3f
+#define BETA_EXTENSION_WINDOW 0.35f
+#define LEG_LENGTH_MAX_OBSERVE 0.455f
 
-/* 【2026-11-20】腿长/腿张角保护总开关, 详见 balance.h 注释。
- * 默认 0 = 关闭 = 自起/站立/行驶完全保持旧行为。 */
-volatile uint8_t leg_guard_en = 0;
+/* 【打滑冻结 s/ds 的锚点, 2026-11-25】
+ * s_anchor  : 打滑期间保持的 s 值(进入时锁存)
+ * raw_anchor: 锁存时刻的轮缘累计里程
+ * prev      : 上一拍 slip 状态, 用于识别进入/退出沿 */
+static uint8_t slip_obs_prev;
+static float slip_obs_s_anchor;
+static float slip_obs_raw_anchor;
+
+/* 【2026-12-04】零力/停放冻结：1 = 本拍不刷新 ten_observe->s/ds，且 State_Update 作废基准。
+ * 由 chassis.c 在零力早退前写入。2026-12-04 起立事故（使能瞬间关节力矩
+ * 单拍跳到 -12.5 N·m）后恢复“零力期间 s/ds 冻结”的旧行为。 */
+volatile uint8_t balance_observe_freeze = 0u;
+
+static float protect_full_extension(float beta)
+{
+    /* 满伸端越过零点会翻转五连杆解，膝间距为零还会导致除零。
+     * 窗口约对应 5 mm 满伸余量。保留正常折叠侧的张角供 S6 和登阶。 */
+    if (beta >= -BETA_EXTENSION_WINDOW && beta < BETA_MIN_EXTENSION)
+        return BETA_MIN_EXTENSION;
+    return beta;
+}
 
 
 void  r_Alpha_beta_calculate(float r_motor_big_leg,float r_motor_small_leg,float r_motor_big_speed,float r_motor_small_speed,r_leg_Resolve *r_leg)
@@ -27,26 +50,12 @@ void  r_Alpha_beta_calculate(float r_motor_big_leg,float r_motor_small_leg,float
      * 旧 31.17°x2 装配常数属旧编码器零点，已并入偏置。
      * 自检：左腿新偏置 6.60945 ≈ 旧 0.32781 + 2π(跨圈) = 6.61100，差 0.0016 rad。
      * 右 β 三代对比：1.64771(第2代) / 1.57548(第3代) / 1.60487(本次)，本次居中。 */
-    r_leg->r_alpha = (r_motor_big_leg - 0.61246f);
-    r_leg->r_beta = -(r_motor_big_leg - r_motor_small_leg) + 1.60487f;
+    /* 2026-11-22 落地后伸对称姿态，以左腿为基准反推右腿偏置。
+     * α 零点 0.61246 → 0.6563325，β 偏置 1.60487 → 1.5423093。 */
+    r_leg->r_alpha = r_motor_big_leg - 0.6563325f;
+    r_leg->r_beta = -(r_motor_big_leg - r_motor_small_leg) + 1.5423093f;
     r_leg->r_alpha = wrap_angle(r_leg->r_alpha, -PI);
-    r_leg->r_beta  = wrap_angle(r_leg->r_beta, BETA_WRAP_LO);
-    /* 【2026-11-20 修】腿张角必须钳在物理范围 [0, π]。
-     * 0   = 两根大腿并拢 -> 腿最长 0.46 m
-     * π   = 两根大腿张开 -> 腿最短 0.136 m
-     * 旧版 wrap 窗口取 [-π/2, 3π/2), 允许腿张角落到 [-π/2, 0) —— 那是公式的
-     *   另一个解: 两膝连线向量翻转 180°, 垂直外推点跑到髋上方, 腿长从 0.46
-     *   直接跳到 0.04 (2026-11-19 20:26 实测 L=0.4600 -> 0.0400, 腿速 -18.67 m/s)。
-     *   之后位置环按 0.04 算误差 -> 满力伸腿 -> 实际卡在限位 -> 顶飞机身 ->
-     *   右腿一并炸掉。机械上腿张角不可能 < 0 (大腿会撞在一起), 钳住即为真值。
-     * 下限取 1e-3 而不是 0: 腿张角=0 时两膝距离=0, 下一层算腿外推系数是 B/0=inf,
-     * 会得到 NaN —— 比 0.04 更糟。1e-3 rad 下腿长 = 0.4599 m, 误差<0.1mm。
-     * 【2026-11-20】改为仅在 leg_guard_en=1(跳跃期间)生效, 不污染自起/站立。 */
-    if (leg_guard_en)
-    {
-        if (r_leg->r_beta < 1e-3f) r_leg->r_beta = 1e-3f;
-        if (r_leg->r_beta > PI)    r_leg->r_beta = PI;
-    }
+    r_leg->r_beta  = protect_full_extension(wrap_angle(r_leg->r_beta, BETA_WRAP_LO));
     r_leg->r_dalpha = r_motor_big_speed;
     r_leg->r_dbeta =r_motor_big_speed - r_motor_small_speed;
 
@@ -104,8 +113,38 @@ void r_wheel_control(float r_wheel_angle_aps,float r_wheel_w_aps,r_Wheel_data *r
 void BalanceObserve(ten_balance_observation *ten_observe)
 {
 
-    ten_observe->s =  (r_wheel.r_x+l_wheel.l_x)/2.0f;
-    ten_observe->ds = (r_wheel.r_dx+l_wheel.l_dx)/2.0f;
+    /* 【打滑阶段B 2026-11-25】打滑时轮缘里程不再代表车体位移, s/ds 不可信。
+     * 继续积分会让 s 以滑移速度漂移、ds 被高估, 而 LQR 的 ds 项系数约 -2.29,
+     * 会把假速度放大成轮力矩 -> 越滑越给力(正反馈)。故打滑期间冻结 s/ds。
+     * 退出时用"锁存 s + (raw_s - 锁存 raw_s)"续接, 扣掉打滑期间积累的假位移:
+     * 直接把 raw 累计值赋回会让 s 阶跃(LQR 看到巨大位置误差会猛给力矩)。 */
+    {
+        const float raw_s  = (r_wheel.r_x + l_wheel.l_x) / 2.0f;
+        const float raw_ds = (r_wheel.r_dx + l_wheel.l_dx) / 2.0f;
+        if (slip_dbg.slip)
+        {
+            if (!slip_obs_prev)   /* 进入沿: 锁存冻结起点 */
+            {
+                slip_obs_s_anchor   = ten_observe->s;
+                slip_obs_raw_anchor = raw_s;
+            }
+            /* 打滑期间 s/ds 保持不更新 */
+        }
+        else
+        {
+            if (slip_obs_prev)    /* 退出沿: 以冻结值为新起点续接 */
+            {
+                slip_obs_s_anchor   = ten_observe->s;
+                slip_obs_raw_anchor = raw_s;
+            }
+            if (!balance_observe_freeze)
+            {
+                ten_observe->s  = slip_obs_s_anchor + (raw_s - slip_obs_raw_anchor);
+                ten_observe->ds = raw_ds;
+            }
+        }
+        slip_obs_prev = slip_dbg.slip;
+    }
 
     ten_observe->yaw = chassis_IMU_data->Yaw* 0.01745329252f;//正负须规定
     ten_observe->dyaw =chassis_IMU_data->Gyro[2];
@@ -120,58 +159,85 @@ void BalanceObserve(ten_balance_observation *ten_observe)
     ten_observe->r_dtheta =r_leg_theta_rate_calculate(&r_leg)-chassis_IMU_data->Gyro[0];
 
 
-    /* 【2026-11-20 修】腿长合理性保护, 仅在 leg_guard_en=1(跳跃期间)生效。
-     * 自起/站立/行驶 完全保持旧行为 —— 初版无条件启用时把
-     *   趴地腿形(伸直 0.46 / 折叠 0.1356)的边缘钳住, 两腿读数被钉死,
-     *   LDot 恒 0 -> 阻尼项与跳变保护全失效 -> 自起彻底卡死
-     *   (实测 2026-11-20 21:18: L=0.4550 恒定, R=0.1360 恒定, F0=-60, F1=+60)。
-     * 启用时: ① 单拍跳变 >50mm 保持上拍值(禁翻分支 0.46->0.04)
-     *         ② 硬限位 [0.10, 0.465] 只防 NaN/无穷, 正常区间 [0.1356, 0.4599]
-     *            一次都不会触发(翻分支防护交给上面的腿张角钳位)。 */
-    /* 【2026-11-21 修】跳变保护必须在【开启那一拍重新锚定】。
-     * 旧写法 last 只在 guard 开启时更新, 关闭期间永远停在【上次跳跃的最后腿长】。
-     *   下次拉杆进蹲伏: guard 0->1, 拿"上次 0.44"去比"这次 0.25" ->
-     *   差 190mm > 50mm -> 读数被冻结在 0.44 -> 位置环按 0.44 算误差 ->
-     *   腿被拖到错误位置, 表现为"拉杆下移反而站得更高, 还不跳"。
-     * 现在用 guard_prev 记住开关沿: 0->1 那一拍直接重锚, 之后才判跳变。 */
+    ten_observe->l_leg_length = l_leg_theta_calculate(&l_leg, 1, 0);
+    ten_observe->r_leg_length = r_leg_theta_calculate(&r_leg, 1, 0);
+    /* 只给满伸边界留余量，短腿观测仍用于折叠起立和登阶就绪判定。 */
+    if (ten_observe->l_leg_length > LEG_LENGTH_MAX_OBSERVE)
+        ten_observe->l_leg_length = LEG_LENGTH_MAX_OBSERVE;
+    if (ten_observe->r_leg_length > LEG_LENGTH_MAX_OBSERVE)
+        ten_observe->r_leg_length = LEG_LENGTH_MAX_OBSERVE;
+
+    /* ===== 车体状态估计（只观测，不接控制）=====
+     * 输入取本拍刚刷新完的腿长/腿角/腿角速度，与 LQR 用的是同一份数据。
+     * 轮缘里程与速度在这里就地重算：本函数已有 r_wheel/l_wheel，不额外
+     * 引入跨文件依赖。state_comp 默认 +1，输出经下方接管块进入 LQR。 */
     {
-        static float l_len_last = 0.0f;
-        static float r_len_last = 0.0f;
-        static uint8_t guard_prev = 0;
-
-        float ll = l_leg_theta_calculate(&l_leg, 1, 0);
-        float rl = r_leg_theta_calculate(&r_leg, 1, 0);
-
-        if (leg_guard_en)
+        State_Input_s st_in;
+        st_in.leg_len[0]    = ten_observe->l_leg_length;
+        st_in.leg_len[1]    = ten_observe->r_leg_length;
+        st_in.leg_theta[0]  = ten_observe->l_theta;
+        st_in.leg_theta[1]  = ten_observe->r_theta;
+        st_in.leg_dtheta[0] = ten_observe->l_dtheta;
+        st_in.leg_dtheta[1] = ten_observe->r_dtheta;
+        st_in.wheel_s       = (r_wheel.r_x  + l_wheel.l_x ) * 0.5f;
+        st_in.wheel_ds      = (r_wheel.r_dx + l_wheel.l_dx) * 0.5f;
+        /* 前向加速度观测：机体系比力减重力投影。
+         * 【2026-12-05 轴向实测】R 板转正后抬车头 22.7°, Accel[1] −0.07→−4.04,
+         * Accel[0] 仅变 −1.2°, Pitch −22.7° —— 前后轴是 Accel[1](Y), 不是 Accel[0]。
+         * 旧版由 grf_observer 的 −sin(p)·ax 单项反推轴归属属误读: 那是完整三轴
+         * ZYX 展开, 不能反映单轴归属。去重力验算: −4.04 − 9.81·sin(−22.7°) = −0.25 ≈ 0。 */
         {
-            if (!guard_prev)
-            {   /* 开启沿: 重新锚定, 不判跳变 */
-                l_len_last = ll;
-                r_len_last = rl;
-                guard_prev = 1;
-            }
-            else
+            const float pitch_g = chassis_IMU_data->Pitch * 0.01745329252f;
+            st_in.acc_fwd = chassis_IMU_data->Accel[1] - 9.81f * sinf(pitch_g);
+        }
+        st_in.dt            = 0.001f;   /* 1 kHz 底盘任务 */
+        st_in.slip          = slip_dbg.slip;
+        st_in.hold          = balance_observe_freeze;   /* 零力/停放：冻结 s，作废基准 */
+        State_Update(&st_in);
+    }
+
+    /* ===== 车体状态估计 → 接入控制（2026-11-30）=====
+     * LQR 用的位移就是这里覆盖后的值：s = 轮缘里程 − 腿水平分量。
+     * state_comp 默认 +1（启用）；写 0 时退回上面打滑冻结块的结果（纯轮缘里程），
+     * 仅用于 A/B 对比；写 −1 可反转补偿方向。
+     * 接管瞬间用偏置对齐，避免 s 阶跃：s 是积分量又是 LQR 的状态量，直接换源会让
+     * 位置误差突然跳一大截，轮子会猛给一下力矩。偏置只写一次，之后不再动。
+     * 关闭补偿（state_comp = 0）时偏置作废，下次接管重新对齐；建议在车体静止时切换。
+     * 【2026-12-09】只接管 s，ds 不再接管 —— ds 保留上面的纯轮速平均 raw_ds
+     * （与同事版一致）。理由: ds 在 LQR 里是速度阻尼项(系数约 −2.29)，改动它
+     * 比改动 s 风险大得多；先单独验证 s 通道，ds 的补偿留待后续单独标定。 */
+    {
+        static uint8_t s_takeover, ds_takeover;
+        static float   s_takeover_offset, ds_takeover_offset;
+
+        if (state_comp != 0.0f && !balance_observe_freeze && state_dbg.inited)
+        {
+            if (!s_takeover)
             {
-                if (fabsf(ll - l_len_last) > 0.05f) ll = l_len_last;
-                if (fabsf(rl - r_len_last) > 0.05f) rl = r_len_last;
+                s_takeover_offset = ten_observe->s - state_dbg.s_est;
+                s_takeover        = 1u;
             }
-
-            if (ll > 0.465f) ll = 0.465f;
-            if (ll < 0.100f) ll = 0.100f;
-            if (rl > 0.465f) rl = 0.465f;
-            if (rl < 0.100f) rl = 0.100f;
-
-            l_len_last = ll;
-            r_len_last = rl;
+            if (!ds_takeover)
+            {
+                ds_takeover_offset = ten_observe->ds - state_dbg.v_est;
+                ds_takeover        = 1u;
+            }
+            /* 【2026-12-09】s / ds 各自独立开关（state_ctrl_s / state_ctrl_ds），
+             * 用于定位抖动来源。两者都用偏置对齐：s 是积分量、ds 进 LQR 的阻尼项
+             * （系数约 −2.29），直接换源会各给一下力矩冲击。 */
+            if (state_ctrl_s != 0.0f)
+                ten_observe->s  = state_dbg.s_est + s_takeover_offset;
+            if (state_ctrl_ds != 0.0f)
+                ten_observe->ds = state_dbg.v_est + ds_takeover_offset;
         }
         else
         {
-            guard_prev = 0;   /* 关闭: 清沿标志, 下次开启重新锚定 */
+            s_takeover  = 0u;
+            ds_takeover = 0u;
         }
-
-        ten_observe->l_leg_length = ll;
-        ten_observe->r_leg_length = rl;
     }
+
+   
 }
 
 
@@ -182,14 +248,7 @@ void  l_Alpha_beta_calculate(float l_motor_big_leg,float l_motor_small_leg,float
     l_leg->l_alpha = (l_motor_big_leg - 3.49184f);
     l_leg->l_beta = -(l_motor_big_leg - l_motor_small_leg) + 6.60945f;
     l_leg->l_alpha = wrap_angle(l_leg->l_alpha, -PI);
-    l_leg->l_beta  = wrap_angle(l_leg->l_beta, BETA_WRAP_LO);
-    /* 【2026-11-20 修】腿张角钳位, 理由同 r_Alpha_beta_calculate 上方注释。
-     * 仅 leg_guard_en=1(跳跃期间)生效。 */
-    if (leg_guard_en)
-    {
-        if (l_leg->l_beta < 1e-3f) l_leg->l_beta = 1e-3f;
-        if (l_leg->l_beta > PI)    l_leg->l_beta = PI;
-    }
+    l_leg->l_beta  = protect_full_extension(wrap_angle(l_leg->l_beta, BETA_WRAP_LO));
     l_leg->l_dalpha = l_motor_big_speed;
     l_leg->l_dbeta =l_motor_big_speed - l_motor_small_speed;
 

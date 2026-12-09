@@ -39,28 +39,16 @@ extern volatile float l_wheel_direction;
  * （实测两腿稳在 0.27 m 而非目标 0.30，偏离 LQR 设计工作点）。
  * 与腿长 PID 输出相加后作为 VMC 的虚拟腿长力 F。 */
 #define LEG_GRAVITY_FF    (50.0f)
-/* 【2026-11-14 五改】一条腿的等效质量 kg。
- * 【实测反推】204658 日志: Fleg=43~50N 时腿静止在 0.157m(目标 0.150),
- *   说明真正托住车的力就是 LEG_GRAVITY_FF=50N, 不是 59.8N。
- *   chassis.h 老注释也写了“站立稳态 Fleg 45~57N/腿 -> 整车约 10kg”。
- *   上一版用 6.1kg -> 多给 9.8N -> 腿被顶上去 9.8/1600=6.1mm, 实测差 7mm 完全对上。
- * 取值: 50/9.8 = 5.1 kg (与 LEG_GRAVITY_FF 自洽)。
- * 仿真扫描(静态平衡50N, acc=5): 4.6->-3.6mm, 5.1->-0.5mm, 6.1->+4.9mm, 6.6->+8.0mm。 */
-#define LEG_MASS_EFF      (5.1f)
-#define LEG_GRAV_ACC      (9.8f)
+#define LEG_PID_OUT_MAX   (150.0f) /* 腿长反馈分量的全量限幅，单位 N。 */
+
 /* 腿长 P-P 级联（手册 §8.1）：F = FF + Kp*(Ldes-L) - Kv*Ldot
  * volatile 全局: 支持 ep 在线整定,无需重编译烧录。
  * Kp_pos: 位置刚度 N/m；Kv_vel: 轴向阻尼 N/(m/s)。
  * 2026-11-01 加强: 800/100 -> 1600/200,压腿长下垂差(6.5N 扰动 8mm->4mm)。
- * Ldot 一阶 LPF 系数（1kHz 循环），截止约 25 Hz */
-#define LEG_VEL_LPF       (0.15f)
-/* 【2026-11-14】电机反馈只有 500Hz，主循环 1kHz -> 每两拍才有一拍新数据。
- * 差分数的零阶保持超时: 超过这么久没有任何腿长变化才判静止并把 raw 归零。
- * 旧写法每拍都清 raw=0, 脉冲串 [v,0,v,0...] 过低通后只剩 0.46v,
- * 阻尼实际只有 92 而不是 200 -> 阻尼比 0.49 -> 蹲下冲过 29mm。 */
-#define LEG_VEL_HOLD_S    (0.005f)
+ * LEG_VEL_LPF(Ldot 低通系数)已迁 chassis_utils.h(随 LegVelEst)。 */
 extern volatile float leg_kp_pos;   /* N/m, 原 800 */
 extern volatile float leg_kv_vel;   /* N/(m/s), 原 100 */
+extern volatile float leg_theta_offset_rad; /* rad, 默认 0，正常平衡时两腿共用 */
 
 /* Roll 补偿（手册 §8.2，符号按本机 IMU 实测定）：
  * ΔF = ROLL_KP*(-roll) - ROLL_KD*gyro[1]，右腿 += ΔF，左腿 -= ΔF。
@@ -72,20 +60,28 @@ extern volatile float leg_kv_vel;   /* N/(m/s), 原 100 */
 extern volatile float roll_kp;      /* N/rad, 原 100 */
 extern volatile float roll_kd;      /* N/(rad/s), 原 10 */
 
-/* 电机反馈量调试映射:在 Ozone/VarScope 全局符号里搜 chassis_dbg 即可
+/* 陀螺Z零偏（2026-11-23 恢复 27ea99e,IMU yaw 回归主源）:
+ * 零力态两段式自动标定——前 2s 固定窗口均值,之后 EMA(τ≈10s) 跟踪温漂;
+ * |Gyro[2]|<0.05 rad/s 门限拒绝搬车污染。从 yaw/dyaw 中扣除,ep 可读写。
+ * 静止漂移实测 -2.5°/min(QEKF 强制 GyroBias[2]=0,Z 轴不可观测)。 */
+extern volatile float gyro_z_bias;        /* rad/s,预期 -0.0007 量级 */
+extern volatile uint8_t gyro_z_calib_stage; /* 0=未开始 1=快采中 2=EMA跟踪 */
+
+/* 电机反馈量调试映射:在 EP 全局符号里搜 chassis_dbg 即可
  * leg_*  : [0]r_front [1]r_behind [2]l_front [3]l_behind
  * wheel_*: [0]l_wheel [1]r_wheel
  * 位置单位 rad,速度单位 rad/s,符号与 ChassisTask 内的控制量一致
  *
- * lqr_x[] 是喂进 LQR 的 10 个状态（单位: m, m/s, rad, rad/s），
- * lqr_u[]     : [0]l_Tw [1]r_Tw [2]l_Tp [3]r_Tp，LQR 输出（N·m）
- * Fleg_cmd[]  : [0]左腿 [1]右腿，重力前馈+PID 后的虚拟腿长力（N）
- * joint_T_cmd : [0]r_front [1]r_behind [2]l_front [3]l_behind，实际关节力矩指令（N·m）
- * Tw_cmd[]    : [0]左轮 [1]右轮，限幅后真正下发的轮力矩（N·m）
- * 排查"往一个方向跑不停"时看这三个：
- *   phi 变负 + Tw 变正            -> 俯仰环方向对
- *   车体回正了但 Tw 不换号        -> s/ds 环没起作用
- *   Tw 在 ±4.9 之间几毫秒来回跳   -> 延迟振荡（控制频率不够） */
+ * 2026-11-23 瘦身: 源量 EP 直读可达的镜像字段已删, 按字段路径读取:
+ *   LQR 输入状态  -> ten_balance_observe（原 lqr_x）
+ *   LQR 输出力矩  -> four_control_datas.l_Tw/r_Tw/l_Tp/r_Tp（原 lqr_u）
+ *   虚拟腿长力    -> four_control_datas.l_Tleg/r_Tleg（原 Fleg_cmd）
+ *   IMU roll      -> chassis_IMU_data->Roll（原 Roll 字段）
+ *   状态机段/武装 -> prone_rec_state / prot_armed / prot_enable（原 prot 位包）
+ * 排查"往一个方向跑不停"时看：
+ *   phi 变负 + four_control_datas.l_Tw 变正  -> 俯仰环方向对
+ *   车体回正了但 l_Tw 不换号                 -> s/ds 环没起作用
+ *   l_Tw 在 ±4.9 之间几毫秒来回跳            -> 延迟振荡（控制频率不够） */
 typedef struct
 {
     float leg_pos[4];
@@ -93,20 +89,20 @@ typedef struct
     float wheel_pos[2];
     float wheel_vel[2];
 
-    float lqr_x[10];
-    float lqr_u[4];
-    float Fleg_cmd[2];
     float Ldot[2];        /* [0]左 [1]右，腿长速度估计（m/s），低通后 */
     float joint_T_cmd[4];
-    float fric_ff[4];     /* [0]r_f [1]r_b [2]l_f [3]l_b，本拍实际叠加的关节摩擦前馈(N·m) */
-    float wheel_ff[2];    /* [0]左轮 [1]右轮，本拍实际叠加的轮端摩擦前馈(N·m) */
+    float fric_ff[4];     /* [0]r_f [1]r_b [2]l_f [3]l_b，限幅后实际生效的关节摩擦前馈(N·m) */
+    float wheel_ff[2];    /* [0]左轮 [1]右轮，限幅后实际生效的轮端摩擦前馈(N·m) */
     float Tw_cmd[2];
-    float Roll;           /* IMU roll，度，调试 roll 补偿用 */
+    float Roll;           /* IMU roll（侧倾角），单位度，本拍值；2026-12-09 恢复，
+                           * 用于排查起立转向时左右轮正压力不等 */
     float dFroll;         /* roll 补偿力差 ΔF（N），右腿为正 */
-    float rec_state;      /* v2 遗留字段(已无读写); 现行状态机读全局 prone_rec_state(0~7) */
     /* ===== T3/T4 翻倒保护（2026-11-05, ep 观察）===== */
     float theta_body[2];  /* [0]左 [1]右, 机体系摆角 = l_theta + Pitch·rad（纯编码器量） */
-    float prot;           /* bit0=监控使能 prot_enable, bit1=态4已武装 prot_armed */
+    float joint_T_base[4];    /* VMC 后电机轴基础力矩，N·m */
+    float wheel_T_base[2];    /* 轮端基础力矩，N·m，前进为正 */
+    float joint_ref_speed[4]; /* 摩擦前馈使用的电机轴参考速度，rad/s */
+    float wheel_ref_speed[2]; /* 摩擦前馈使用的轮缘参考速度，m/s */
 } Chassis_Dbg_s;
 extern volatile Chassis_Dbg_s chassis_dbg;
 
