@@ -137,10 +137,23 @@ void BalanceObserve(ten_balance_observation *ten_observe)
                 slip_obs_s_anchor   = ten_observe->s;
                 slip_obs_raw_anchor = raw_s;
             }
+            /* 【2026-12-10】接管生效时本拍末尾会用 s_est/v_est 覆盖，这里就不再
+             * 写 raw：否则 s/ds 在同一拍内先 raw 后估计值，EP 采样正好落在
+             * BalanceObserve 中段（本块写入 ~ 末尾接管块覆盖，中间隔着腿正解的
+             * atan2/sqrt）时就会读到 raw，曲线上表现为"s 在 s_est 和 raw 之间
+             * 来回跳"。三轮实测(230627.csv)：state_ctrl_s/inited/freeze 全部
+             * 恒定，s − s_est 却稳定分成 σ=0.0010 和 σ=0.0060 两簇，段长平均
+             * 2.1 拍，即采样相位扫过该窗口 —— 是观测伪影，不是控制逻辑跳变。
+             * 跳过 raw 写不影响 takeover 偏置：偏置用上一拍末值对齐（那时也是
+             * raw），且被跳过的值本来就会被覆盖，进不了 LQR。 */
+            const uint8_t s_from_est  = (state_comp != 0.0f) && (state_ctrl_s  != 0.0f) && state_dbg.inited;
+            const uint8_t ds_from_est = (state_comp != 0.0f) && (state_ctrl_ds != 0.0f) && state_dbg.inited;
             if (!balance_observe_freeze)
             {
-                ten_observe->s  = slip_obs_s_anchor + (raw_s - slip_obs_raw_anchor);
-                ten_observe->ds = raw_ds;
+                if (!s_from_est)
+                    ten_observe->s  = slip_obs_s_anchor + (raw_s - slip_obs_raw_anchor);
+                if (!ds_from_est)
+                    ten_observe->ds = raw_ds;
             }
         }
         slip_obs_prev = slip_dbg.slip;

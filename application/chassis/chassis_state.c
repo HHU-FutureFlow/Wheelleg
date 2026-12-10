@@ -33,12 +33,22 @@ volatile float state_comp = 1.0f;
  * 高频占比翻倍；s 单独接管只比噪声底高 0.015°。回退为只开 s。
  * A/B 时剩余通道可在 EP 侧边栏在线改，不必重烧。 */
 volatile float state_ctrl_s  = 1.0f;   /* 非0: 用 s_est 覆盖 LQR 的 s */
-volatile float state_ctrl_ds = 0.0f;   /* 非0: 用 v_est 覆盖 LQR 的 ds */
+volatile float state_ctrl_ds = 1.0f;   /* 【2026-12-10 打开】非0: 用 v_est 覆盖 LQR 的 ds。
+                                        * 与 12-09 第三轮的区别: 那次 v_est 直接是"轮速-补偿"未滤波,
+                                        * 接管后姿态 p2p 0.080->0.164°、hz 7->11 高频占比翻倍, 故回退。
+                                        * 本次 v_est 已走卡尔曼(kal_enable=1), 台架实测匀速 0.30 m/s 平台段
+                                        * (emberprobe-live-20261210-211416.csv, 343 拍):
+                                        *   均值 0.30111(v) vs 0.29995(v_meas) —— 偏差 0.4%
+                                        *   σ 0.02474 vs 0.05469 —— 噪声降 55%
+                                        * K_v 全程恒定 0.0416。 */
 
 /* ---- 速度卡尔曼参数（初值靠推算，必须上台架现场调，见 chassis_state.h 说明）---- */
-volatile float kal_enable   = 0.0f;    /* 【2026-12-04 暂时关闭】使能瞬间关节力矩爆到 -18.8 N·m；
-                                        * 2026-12-05 查明是 acc_fwd 用错轴(Accel[0]→Accel[1])，
-                                        * 换轴后需重新标定 kal_acc_sign 与零偏再开 */
+volatile float kal_enable   = 1.0f;    /* 【2026-12-10 打开】v_est 改由卡尔曼输出。
+                                        * 2026-12-04 曾因关节力矩爆到 -18.8 N·m 关闭，12-05 查明是
+                                        * acc_fwd 用错轴(Accel[0]→Accel[1])。轴与符号已重新标定：
+                                        * kal_acc_sign=-1、kal_acc_bias=0、kal_r_a=2.0、kal_r_v=0.0005，
+                                        * 三次实测确认"前推 a_meas 先负后正"。
+                                        * 注意：只改 v_est 来源，state_ctrl_ds 仍为 0，LQR 的 ds 不受影响。 */
 volatile float kal_q        = 1000.0f; /* 目标：a 的修正时间常数 ≈ 16 ms */
 volatile float kal_r_v      = 0.0005f; /* 轮速残差按 ±22 mm/s 取方差（旧 0.0025 偏软） */
 volatile float kal_r_a      = 2.0f;    /* 加速度计噪声按 ±1.4 m/s^2 取方差，留起立振动余量（旧 0.25 过信）。
