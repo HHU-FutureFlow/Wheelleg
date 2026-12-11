@@ -17,7 +17,10 @@ STATE_NAMES = ['s', 'ds', 'yaw', 'dyaw', 'thl', 'dthl', 'thr', 'dthr', 'phi', 'd
 # ---- 权重（Bryson：Q_ii = 1/σ_i^2，σ = 可接受的最大偏差） ----
 SIGMA_X = dict(s=0.28, ds=0.80, yaw=0.50, dyaw=2.0,
                th=0.12, dth=3.0, phi=0.12, dphi=2.5)
-SIGMA_U = dict(Tw=0.8, Tp=4.0)
+# Tw 0.8→0.5 (2026-12-01 轮电机抖动治理): ds 噪声→Tw RMS 2.29→1.45 N·m(-37%),
+# dθ 1.06→0.75; 闭环最慢极点 -1.12→-1.10、延迟裕度 16ms 不变; 被推0.5m/s峰值Tw
+# 1.13→0.72(响应略肉可接受)。历史: 1.0(19b0ea0)→0.8(834b105)→0.8 定版(e9f0732)。
+SIGMA_U = dict(Tw=0.5, Tp=4.0)
 
 
 def physical_model(p):

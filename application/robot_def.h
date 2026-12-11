@@ -212,6 +212,13 @@ typedef enum
     CHASSIS_PARK_LINK_LOST
 } chassis_park_cmd_e;
 
+typedef enum
+{
+    CHASSIS_RC_FORWARD_INACTIVE = 0,
+    CHASSIS_RC_FORWARD_DEFLECTED,
+    CHASSIS_RC_FORWARD_CENTERED,
+} chassis_rc_forward_e;
+
 // cmd发布的底盘控制数据,由chassis订阅
 typedef struct
 {
@@ -229,6 +236,7 @@ typedef struct
     uint8_t jump_command;        /* chassis_jump_cmd_e，SBUS 跳跃按住、松杆或取消 */
     uint8_t park_command;        /* chassis_park_cmd_e，SBUS SW0 停放及其掉线锁存 */
     int8_t spin_command;         /* 小陀螺: 0=关, +1=左转陀螺, -1=右转陀螺(右杆水平推满两端触发) */
+    uint8_t rc_forward;           /* chassis_rc_forward_e，纵向摇杆过低通前的状态 */
 
 } Chassis_Ctrl_Cmd_s;
 
