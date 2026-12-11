@@ -1,6 +1,7 @@
 #include "balance.h"
 #include "chassis.h"
-#include "general_def.h"
+#include "chassis_slip.h"
+#include "chassis_state.h"
 #include "math.h"
 
 /* 把角度归一化到 [lo, lo+2π)。
@@ -15,6 +16,19 @@ static float wrap_angle(float a, float lo)
 #define BETA_MIN_EXTENSION 1.0e-3f
 #define BETA_EXTENSION_WINDOW 0.35f
 #define LEG_LENGTH_MAX_OBSERVE 0.455f
+
+/* 【打滑冻结 s/ds 的锚点, 2026-11-25】
+ * s_anchor  : 打滑期间保持的 s 值(进入时锁存)
+ * raw_anchor: 锁存时刻的轮缘累计里程
+ * prev      : 上一拍 slip 状态, 用于识别进入/退出沿 */
+static uint8_t slip_obs_prev;
+static float slip_obs_s_anchor;
+static float slip_obs_raw_anchor;
+
+/* 【2026-12-04】零力/停放冻结：1 = 本拍不刷新 ten_observe->s/ds，且 State_Update 作废基准。
+ * 由 chassis.c 在零力早退前写入。2026-12-04 起立事故（使能瞬间关节力矩
+ * 单拍跳到 -12.5 N·m）后恢复“零力期间 s/ds 冻结”的旧行为。 */
+volatile uint8_t balance_observe_freeze = 0u;
 
 static float protect_full_extension(float beta)
 {
@@ -99,32 +113,63 @@ void r_wheel_control(float r_wheel_angle_aps,float r_wheel_w_aps,r_Wheel_data *r
 void BalanceObserve(ten_balance_observation *ten_observe)
 {
 
-    ten_observe->s =  (r_wheel.r_x+l_wheel.l_x)/2.0f;
-    ten_observe->ds = (r_wheel.r_dx+l_wheel.l_dx)/2.0f;
+    /* 【打滑阶段B 2026-11-25】打滑时轮缘里程不再代表车体位移, s/ds 不可信。
+     * 继续积分会让 s 以滑移速度漂移、ds 被高估, 而 LQR 的 ds 项系数约 -2.29,
+     * 会把假速度放大成轮力矩 -> 越滑越给力(正反馈)。故打滑期间冻结 s/ds。
+     * 退出时用"锁存 s + (raw_s - 锁存 raw_s)"续接, 扣掉打滑期间积累的假位移:
+     * 直接把 raw 累计值赋回会让 s 阶跃(LQR 看到巨大位置误差会猛给力矩)。 */
+    {
+        const float raw_s  = (r_wheel.r_x + l_wheel.l_x) / 2.0f;
+        const float raw_ds = (r_wheel.r_dx + l_wheel.l_dx) / 2.0f;
+        if (slip_dbg.slip)
+        {
+            if (!slip_obs_prev)   /* 进入沿: 锁存冻结起点 */
+            {
+                slip_obs_s_anchor   = ten_observe->s;
+                slip_obs_raw_anchor = raw_s;
+            }
+            /* 打滑期间 s/ds 保持不更新 */
+        }
+        else
+        {
+            if (slip_obs_prev)    /* 退出沿: 以冻结值为新起点续接 */
+            {
+                slip_obs_s_anchor   = ten_observe->s;
+                slip_obs_raw_anchor = raw_s;
+            }
+            /* 【2026-12-10】接管生效时本拍末尾会用 s_est/v_est 覆盖，这里就不再
+             * 写 raw：否则 s/ds 在同一拍内先 raw 后估计值，EP 采样正好落在
+             * BalanceObserve 中段（本块写入 ~ 末尾接管块覆盖，中间隔着腿正解的
+             * atan2/sqrt）时就会读到 raw，曲线上表现为"s 在 s_est 和 raw 之间
+             * 来回跳"。三轮实测(230627.csv)：state_ctrl_s/inited/freeze 全部
+             * 恒定，s − s_est 却稳定分成 σ=0.0010 和 σ=0.0060 两簇，段长平均
+             * 2.1 拍，即采样相位扫过该窗口 —— 是观测伪影，不是控制逻辑跳变。
+             * 跳过 raw 写不影响 takeover 偏置：偏置用上一拍末值对齐（那时也是
+             * raw），且被跳过的值本来就会被覆盖，进不了 LQR。 */
+            const uint8_t s_from_est  = (state_comp != 0.0f) && (state_ctrl_s  != 0.0f) && state_dbg.inited;
+            const uint8_t ds_from_est = (state_comp != 0.0f) && (state_ctrl_ds != 0.0f) && state_dbg.inited;
+            if (!balance_observe_freeze)
+            {
+                if (!s_from_est)
+                    ten_observe->s  = slip_obs_s_anchor + (raw_s - slip_obs_raw_anchor);
+                if (!ds_from_est)
+                    ten_observe->ds = raw_ds;
+            }
+        }
+        slip_obs_prev = slip_dbg.slip;
+    }
 
     ten_observe->yaw = chassis_IMU_data->Yaw* 0.01745329252f;//正负须规定
     ten_observe->dyaw =chassis_IMU_data->Gyro[2];
     
-    const float pitch = chassis_IMU_data->Pitch * DEGREE_2_RAD;
-    const float roll = chassis_IMU_data->Roll * DEGREE_2_RAD;
-    const float *gyro = chassis_IMU_data->Gyro;
-    const float cos_roll = cosf(roll);
-    float pitch_rate = gyro[0];
-    /* EKF 采用 Rz(Yaw) Ry(Roll) Rx(Pitch)。侧倾自旋时，机体 X 轴角速度含偏航投影。
-     * 接近欧拉角奇异位形时沿用机体轴速度，避免恢复过程中放大噪声。 */
-    if (fabsf(cos_roll) > 0.25f)
-    {
-        pitch_rate += (gyro[1] * sinf(pitch) + gyro[2] * cosf(pitch)) *
-                      (sinf(roll) / cos_roll);
-    }
-    ten_observe->phi = -pitch;
-    ten_observe->dphi = -pitch_rate;
+    ten_observe->phi = -chassis_IMU_data->Pitch* 0.01745329252f;
+    ten_observe->dphi =-chassis_IMU_data->Gyro[0];
 
-    /* 与 chassis.c 的恢复阻尼、登阶目标共用同一次俯仰率换算。 */
-    ten_observe->l_theta = l_leg_theta_calculate(&l_leg, 0, 1) + ten_observe->phi;
-    ten_observe->l_dtheta = l_leg_theta_rate_calculate(&l_leg) + ten_observe->dphi;
-    ten_observe->r_theta = r_leg_theta_calculate(&r_leg, 0, 1) + ten_observe->phi;
-    ten_observe->r_dtheta = r_leg_theta_rate_calculate(&r_leg) + ten_observe->dphi;
+    ten_observe->l_theta =l_leg_theta_calculate(&l_leg, 0, 1)-chassis_IMU_data->Pitch* 0.01745329252f;
+    ten_observe->l_dtheta =l_leg_theta_rate_calculate(&l_leg)-chassis_IMU_data->Gyro[0];
+
+    ten_observe->r_theta =r_leg_theta_calculate(&r_leg, 0, 1)-chassis_IMU_data->Pitch* 0.01745329252f;
+    ten_observe->r_dtheta =r_leg_theta_rate_calculate(&r_leg)-chassis_IMU_data->Gyro[0];
 
 
     ten_observe->l_leg_length = l_leg_theta_calculate(&l_leg, 1, 0);
@@ -134,6 +179,76 @@ void BalanceObserve(ten_balance_observation *ten_observe)
         ten_observe->l_leg_length = LEG_LENGTH_MAX_OBSERVE;
     if (ten_observe->r_leg_length > LEG_LENGTH_MAX_OBSERVE)
         ten_observe->r_leg_length = LEG_LENGTH_MAX_OBSERVE;
+
+    /* ===== 车体状态估计（只观测，不接控制）=====
+     * 输入取本拍刚刷新完的腿长/腿角/腿角速度，与 LQR 用的是同一份数据。
+     * 轮缘里程与速度在这里就地重算：本函数已有 r_wheel/l_wheel，不额外
+     * 引入跨文件依赖。state_comp 默认 +1，输出经下方接管块进入 LQR。 */
+    {
+        State_Input_s st_in;
+        st_in.leg_len[0]    = ten_observe->l_leg_length;
+        st_in.leg_len[1]    = ten_observe->r_leg_length;
+        st_in.leg_theta[0]  = ten_observe->l_theta;
+        st_in.leg_theta[1]  = ten_observe->r_theta;
+        st_in.leg_dtheta[0] = ten_observe->l_dtheta;
+        st_in.leg_dtheta[1] = ten_observe->r_dtheta;
+        st_in.wheel_s       = (r_wheel.r_x  + l_wheel.l_x ) * 0.5f;
+        st_in.wheel_ds      = (r_wheel.r_dx + l_wheel.l_dx) * 0.5f;
+        /* 前向加速度观测：机体系比力减重力投影。
+         * 【2026-12-05 轴向实测】R 板转正后抬车头 22.7°, Accel[1] −0.07→−4.04,
+         * Accel[0] 仅变 −1.2°, Pitch −22.7° —— 前后轴是 Accel[1](Y), 不是 Accel[0]。
+         * 旧版由 grf_observer 的 −sin(p)·ax 单项反推轴归属属误读: 那是完整三轴
+         * ZYX 展开, 不能反映单轴归属。去重力验算: −4.04 − 9.81·sin(−22.7°) = −0.25 ≈ 0。 */
+        {
+            const float pitch_g = chassis_IMU_data->Pitch * 0.01745329252f;
+            st_in.acc_fwd = chassis_IMU_data->Accel[1] - 9.81f * sinf(pitch_g);
+        }
+        st_in.dt            = 0.001f;   /* 1 kHz 底盘任务 */
+        st_in.slip          = slip_dbg.slip;
+        st_in.hold          = balance_observe_freeze;   /* 零力/停放：冻结 s，作废基准 */
+        State_Update(&st_in);
+    }
+
+    /* ===== 车体状态估计 → 接入控制（2026-11-30）=====
+     * LQR 用的位移就是这里覆盖后的值：s = 轮缘里程 − 腿水平分量。
+     * state_comp 默认 +1（启用）；写 0 时退回上面打滑冻结块的结果（纯轮缘里程），
+     * 仅用于 A/B 对比；写 −1 可反转补偿方向。
+     * 接管瞬间用偏置对齐，避免 s 阶跃：s 是积分量又是 LQR 的状态量，直接换源会让
+     * 位置误差突然跳一大截，轮子会猛给一下力矩。偏置只写一次，之后不再动。
+     * 关闭补偿（state_comp = 0）时偏置作废，下次接管重新对齐；建议在车体静止时切换。
+     * 【2026-12-09】只接管 s，ds 不再接管 —— ds 保留上面的纯轮速平均 raw_ds
+     * （与同事版一致）。理由: ds 在 LQR 里是速度阻尼项(系数约 −2.29)，改动它
+     * 比改动 s 风险大得多；先单独验证 s 通道，ds 的补偿留待后续单独标定。 */
+    {
+        static uint8_t s_takeover, ds_takeover;
+        static float   s_takeover_offset, ds_takeover_offset;
+
+        if (state_comp != 0.0f && !balance_observe_freeze && state_dbg.inited)
+        {
+            if (!s_takeover)
+            {
+                s_takeover_offset = ten_observe->s - state_dbg.s_est;
+                s_takeover        = 1u;
+            }
+            if (!ds_takeover)
+            {
+                ds_takeover_offset = ten_observe->ds - state_dbg.v_est;
+                ds_takeover        = 1u;
+            }
+            /* 【2026-12-09】s / ds 各自独立开关（state_ctrl_s / state_ctrl_ds），
+             * 用于定位抖动来源。两者都用偏置对齐：s 是积分量、ds 进 LQR 的阻尼项
+             * （系数约 −2.29），直接换源会各给一下力矩冲击。 */
+            if (state_ctrl_s != 0.0f)
+                ten_observe->s  = state_dbg.s_est + s_takeover_offset;
+            if (state_ctrl_ds != 0.0f)
+                ten_observe->ds = state_dbg.v_est + ds_takeover_offset;
+        }
+        else
+        {
+            s_takeover  = 0u;
+            ds_takeover = 0u;
+        }
+    }
 
    
 }

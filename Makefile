@@ -167,6 +167,9 @@ application/chassis/grf_observer.c \
 application/chassis/step_collision.c \
 application/chassis/VMC.c \
 application/chassis/balance.c \
+application/chassis/chassis_slip.c \
+application/chassis/chassis_state.c \
+application/chassis/chassis_jump.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/robot.c \

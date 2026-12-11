@@ -96,6 +96,8 @@ typedef struct
     float fric_ff[4];     /* [0]r_f [1]r_b [2]l_f [3]l_b，限幅后实际生效的关节摩擦前馈(N·m) */
     float wheel_ff[2];    /* [0]左轮 [1]右轮，限幅后实际生效的轮端摩擦前馈(N·m) */
     float Tw_cmd[2];
+    float Roll;           /* IMU roll（侧倾角），单位度，本拍值；2026-12-09 恢复，
+                           * 用于排查起立转向时左右轮正压力不等 */
     float dFroll;         /* roll 补偿力差 ΔF（N），右腿为正 */
     /* ===== T3/T4 翻倒保护（2026-11-05, ep 观察）===== */
     float theta_body[2];  /* [0]左 [1]右, 机体系摆角 = l_theta + Pitch·rad（纯编码器量） */

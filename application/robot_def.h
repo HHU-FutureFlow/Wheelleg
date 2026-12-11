@@ -38,7 +38,10 @@
 #define WHEELLEG_DEBUG_MODE 0
 #endif
 
-/* 首次整合用现有底盘做基线构建，跳跃和三组常态试验分别在编译时开启。 */
+/* 首次整合用现有底盘做基线构建，跳跃和三组常态试验分别在编译时开启。
+ * 【2026-12-09】默认改回 0，与同事版 Wheelleg-main 对齐：跳跃模块会让
+ * ChassisJump_Update 常驻并改写 feedback.wheel_theta_scale / hip_pitch_scale，
+ * 排除它对本轮平衡/起立调试的干扰。做跳跃时再单独置 1。 */
 #ifndef WHEELLEG_JUMP_ENABLE
 #define WHEELLEG_JUMP_ENABLE 0
 #endif

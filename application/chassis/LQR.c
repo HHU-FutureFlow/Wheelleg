@@ -86,7 +86,9 @@ float K_l040[4][10] =
  * 带 k 中心 = 0.15 + 0.05k, 相邻带边界 = 0.175 + 0.05k。
  * 上电默认 0.30 带; 恢复流程从低腿长(折叠≈0.11)起步时, 首几次调用会逐带降到 l015。 */
 static float (*const K_sets[6])[10] = { K_l015, K_l020, K_l025, K_l030, K_l035, K_l040 };
-static uint8_t lqr_k_band = 3;      /* ep 可读: 当前 K 组下标 0..5 */
+/* 【2026-12-04】提为 volatile 供 ep 直读: 起立升腿跨 0.15/0.20/0.25 三个带,
+ * 换带即换 LESO 的 Ae/Be/L 表, 是 d̂ 跳变的触发点, 必须能看到它什么时候换。 */
+volatile uint8_t lqr_k_band = 3;    /* ep 可读: 当前 K/LESO 表下标 0..5 */
 
 float rate = 1.0f;
 
@@ -103,13 +105,19 @@ volatile float air_tp_max = 8.0f;    /* N·m */
  * 生成脚本同时输出离线仿真报告。
  * 补偿仅输出端 u = u_LQR − d̂; LQR 量测不动; u_real 喂上一拍实际输出。
  * 护栏: enable=0 只观测不补偿; 非 wheel_block_mask==0 时账目作废重置。 */
-volatile float leso_enable = 1.0f;   /* 补偿生效(2026-11-26 观测验收通过后开启)*/
+/* 【2026-12-05 恢复启用】轴向问题已定位并修正（R 板装反 90°），
+ * LESO 过补偿的怀疑不再成立，写回 1.0f 恢复补偿。
+ * 若再次出现"越补越晃"，先降到 leso_comp_gain=0.3 再排查。 */
+volatile float leso_enable = 1.0f;   /* 补偿生效开关 */
 volatile float leso_d_max = 6.0f;    /* d̂ 限幅 N·m */
 volatile float leso_comp_gain = 0.6f; /* 补偿增益 0~1: 0.3 试探方向, 稳定后逐步加大 */
 
 /* ep 验证镜像: 4 路 d̂ 与关键残差 */
 volatile float leso_dhat_l_tw, leso_dhat_r_tw, leso_dhat_l_tp, leso_dhat_r_tp;
 volatile float leso_e_s, leso_e_lth, leso_e_rth, leso_e_phi;
+/* 【2026-12-04】实际生效的补偿系数 = leso_enable 与三个门限的乘积。
+ * 起立 S1~S4 恒 0, S5(PRS_DONE) 才等于 leso_enable; ep 读它可确认"这一拍到底补没补"。 */
+volatile float leso_les_gain;
 
 static leso_t leso_state;
 
@@ -133,9 +141,23 @@ void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *
               uint8_t step_leg_mask, const LQR_FeedbackOptions_s *options,
               four_control_data *control_datas)
 {
+    /* x[10] = 10 维状态误差向量, 顺序必须与 K 表列序严格一致:
+     *   x[0]=s     位移误差 m         x[1]=ds    速度误差 m/s
+     *   x[2]=yaw   航向误差 rad       x[3]=dyaw  航向角速度误差 rad/s
+     *   x[4]=lθ    左腿与竖直夹角误差 rad   x[5]=ldθ 左腿角速度误差 rad/s
+     *   x[6]=rθ    右腿与竖直夹角误差 rad   x[7]=rdθ 右腿角速度误差 rad/s
+     *   x[8]=φ     机身 pitch 误差 rad x[9]=dφ    机身 pitch 角速度误差 rad/s
+     * u[4] = 4 维控制量: u[0]=lTw 左轮力矩, u[1]=rTw 右轮力矩,
+     *                     u[2]=lTp 左髆摆矩, u[3]=rTp 右髆摆矩。单位 N·m。
+     * 注意: u 算出来是"模型正方向"力矩, 写回 control_datas 时要取负号,
+     *       因为本车电机安装方向与模型正方向相反(见函数末尾赋值)。 */
     float x[10];
     float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    /* L_avg  = 双腿实测腿长平均值 m, 用来选 K 表工作点
+     * lqr_k_band = K 表下标 0~5(对应腿长 0.15/0.20/0.25/0.30/0.35/0.40 m)
+     *   带间留 ±0.01 m 迟滞, 防止腿长在带上界抖动时 K 表来回切。
+     * K = 当前工作点的增益矩阵指针, 形状 [4][10]: 4 路输出 × 10 维状态。 */
     /* 双腿实测平均腿长选带(双腿由恢复/平衡保持一致, 单腿卡住时取平均仍是合理工作点) */
     float L_avg = 0.5f * (observe->l_leg_length + observe->r_leg_length);
     while (lqr_k_band < 5 &&
@@ -145,6 +167,11 @@ void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *
            L_avg < (0.175f + 0.05f * (lqr_k_band - 1)) - 0.01f)
         lqr_k_band--;
     float (*K)[10] = K_sets[lqr_k_band];
+
+    /* ===== 拼状态误差向量 x = 实测 − 目标 =====
+     * balance_targets 是平衡/行驶目标; observe 是观测值。
+     * x[0] 先过一个带状死区(deadband): 位置环对几毫米的静差不过度反应,
+     *      免得轮子为了抹平零漂一直磨地。 */
 
     x[0] = LQR_PositionError(observe->s - balance_targets->s_target,
                              options->position_deadband);
@@ -201,21 +228,44 @@ void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *
      * 作废账目+落地重置, 两者均不需 gate。 */
     if (wheel_block_mask == 0 && prone_rec_state == PRS_DONE)
     {
+        /* y[LESO_N=10] = 观测向量, 喂给观测器的【实测状态】。
+         * 顺序必须与 Ae/Be/L 表的列序一致(s|ds|yaw|dyaw|lθ|ldθ|rθ|rdθ|φ|dφ)。
+         * 注意: y[0] 和 y[1] 取的是 observe->s / observe->ds,
+         *       而这两个值在 balance.c 里可能已被 state_comp 腿摆补偿改写过, */
         const float y[LESO_N] = {
             observe->s, observe->ds, observe->yaw, observe->dyaw,
             observe->l_theta, observe->l_dtheta,
             observe->r_theta, observe->r_dtheta,
             observe->phi, observe->dphi};
+
+        /* u_real[LESO_M=4] = 上一拍【实际真正作用到机器人上】的 4 路力矩。
+         * 必须是实际值而不是本拍算出来的指令值 —— 观测器靠"模型预测 vs 实测"的
+         * 差额来反推扰动, u 给错就等于往账本里记错账。
+         * 顺序与 Be 表列序一致: lTw | rTw | lTp | rTp。 */
         const float u_real[LESO_M] = {
             chassis_dbg.Tw_cmd[0], chassis_dbg.Tw_cmd[1],       /* 轮实际指令(含摩擦前馈) */
             -(chassis_dbg.joint_T_cmd[2] + chassis_dbg.joint_T_cmd[3]), /* 左侧 VMC 输出镜像取负，取反还原模型摆矩 */
             chassis_dbg.joint_T_cmd[0] + chassis_dbg.joint_T_cmd[1]};  /* 右髋等效 Tp */
+
+        /* leso_update = 跑一拍观测器: x̂⁺ = Ae·x̂ + Be·u + L·(y − x̂[0:10])
+         * 传的是当前腿长对应的那张表(与 lqr_k_band 同带同切)。 */
         leso_update(&leso_state, y, u_real, leso_ae_sets[lqr_k_band],
                     leso_be_sets[lqr_k_band], leso_l_sets[lqr_k_band], leso_d_max);
+
+        /* xe[10..13] = d̂ 四路扰动估计(单位 N·m), 就是 LESO 唯一的产出:
+         *   xe[10] = d̂_lTw  左轮摩擦/死区等未建模阻力
+         *   xe[11] = d̂_rTw  右轮
+         *   xe[12] = d̂_lTp  左髋
+         *   xe[13] = d̂_rTp  右髋
+         * 下面 4 行只是把它们搬出来给 EP 面板看。 */
         leso_dhat_l_tw = leso_state.xe[10];
         leso_dhat_r_tw = leso_state.xe[11];
         leso_dhat_l_tp = leso_state.xe[12];
         leso_dhat_r_tp = leso_state.xe[13];
+
+        /* leso_e_s / _lth / _rth / _phi = 一步预测残差 y − x̂(实测 − 估计)。
+         * 因为 10 个状态全部实测(Ce=[I 0]), 这些残差会被 L 快速拉回 0,
+         * 所以它们只能看【瞬态】, 不能用它们判断"坐标对不对"。 */
         leso_e_s   = y[0] - leso_state.xe[0];
         leso_e_lth = y[4] - leso_state.xe[4];
         leso_e_rth = y[6] - leso_state.xe[6];
@@ -223,13 +273,23 @@ void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *
     }
     else
     {
-        leso_state.inited = 0u;
+        leso_state.inited = 0u;   /* 非完整接管期: 账目作废, 下次重新对齐 */
     }
+
+    /* les_gain = 补偿开关系数: 1×leso_enable 生效, 0 = 只观测不补偿。
+     * 三个条件同时成立才给 1: 无轮子空转 / 常规控制 / 观测器已初始化。 */
     const float les_gain = (wheel_block_mask == 0 && prone_rec_state == PRS_DONE &&
                             leso_state.inited) ? leso_enable : 0.0f;
+    leso_les_gain = les_gain;   /* ep 镜像: 本拍补偿是否生效(0 = 只观测不补偿) */
+
+    /* les_d[4] = 取扰动估计的局部副本, 顺序同上 lTw|rTw|lTp|rTp */
     const float les_d[4] = {leso_state.xe[10], leso_state.xe[11],
                             leso_state.xe[12], leso_state.xe[13]};
 
+    /* 最终输出 = LQR 反馈(−u) 再减去扰动补偿。
+     * 减号理由: d̂ 记的是"额外阻力", 要抵消它就得反向补同样大小。
+     * leso_comp_gain(默认 0.6) = 只补 60%, 留 40% 余量防观测器自己震荡。
+     * control_datas->*_Tw / *_Tp 是真正下发给电机的力矩。 */
     control_datas->l_Tw = -u[0] - les_d[0] * les_gain * leso_comp_gain;
     control_datas->r_Tw = -u[1] - les_d[1] * les_gain * leso_comp_gain;
     control_datas->l_Tp = -u[2] - les_d[2] * les_gain * leso_comp_gain;

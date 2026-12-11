@@ -2,6 +2,8 @@
 #define BALANCE_H
 #pragma once
 
+#include <stdint.h>
+
 
 
 
@@ -114,6 +116,8 @@ typedef struct {
 
 float r_leg_theta_calculate(r_leg_Resolve *r_leg,int r_L,int r_theta);
 void BalanceObserve(ten_balance_observation *ten_observe);
+/* 零力/停放冻结：chassis.c 在零力早退前置 1，使 ten_observe->s/ds 保持原值。 */
+extern volatile uint8_t balance_observe_freeze;
 void  r_Alpha_beta_calculate(float r_motor_big_leg,float r_motor_small_leg,float r_motor_big_speed,float r_motor_small_speed,r_leg_Resolve *r_leg);
 float r_leg_theta_rate_calculate(r_leg_Resolve *r_leg);
 void r_wheel_control(float r_wheel_angle,float r_wheel_w,r_Wheel_data *r_wheel);

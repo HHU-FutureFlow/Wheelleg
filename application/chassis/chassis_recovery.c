@@ -143,11 +143,17 @@ void Recovery_NotifyZeroForceEnter(void)
 
 void Recovery_NotifyZeroForceExit(void)
 {
-    /* 自起恢复段(态1~4/态6)被急停中断: 位形可能被人为改变, 回 S0 重新判定。
-     * 站立态(S5)不回 —— 日常切零力急停再恢复, 无缝接回站立控制不引入断力。
-     * S7 不回(切零力正是它的确认动作, seen_zf 留给同拍态7 块消费武装)。 */
-    if ((prone_rec_state >= PRS_EXTEND && prone_rec_state <= PRS_LQR_RAMP)
-        || prone_rec_state == PRS_QUICK)
+    /* 切零力期间车体可能被彻底挪动/放倒, 退出沿一律回 S0 重判位形。
+     * 原设计只回自起恢复段(态1~4/态6), 站立态 DONE 不回 —— 2026-12-10 实测
+     * 事故: 站立中切零力, 车塌成折叠位形(L 0.25->0.11), 切出后状态机仍停在
+     * DONE, LQR 拿站立 K 表硬拉一台躺着的车, 双腿被拉到 0.25 把车顶翻,
+     * yaw 猛转 100°+ 失控(emberprobe-live-20261210-205723.csv 两次复现:
+     * 记录起始即 state=5 而腿长 0.111)。位形仍合格的会在 S0 的 50ms 有效
+     * 驻留后原样判回 DONE, 代价只是 50ms 判定窗。
+     * S7 例外: 态7 的动作是翻身, 切零力正是它等的人为确认; 若 S7 也回 S0,
+     * 就变成"确认->回 S0 重判->又判回 S7->再等确认"的循环, 翻身永远执行
+     * 不到。seen_zf 留给同拍态7 块消费武装。 */
+    if (prone_rec_state != PRS_FLIP)
     {
         Recovery_RestartDetect();
     }

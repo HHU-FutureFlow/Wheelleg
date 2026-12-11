@@ -22,6 +22,8 @@
 #include "chassis_step_leg.h"
 #include "chassis_recovery.h"
 #include "chassis_park.h"
+#include "chassis_slip.h"
+#include "chassis_state.h"
 #include "daemon.h"
 #include "stm32f4xx_hal.h"
 #include <math.h>
@@ -67,7 +69,39 @@ volatile float leg_theta_offset_short_delta_rad = -0.03f; /* rad，15 cm 相对�
 volatile float leg_theta_offset_long_delta_rad = +0.01f;  /* rad，35 cm 相对基准，初值待实车 */
 volatile float roll_kp    = 400.0f;     /* N/rad, roll 补偿刚度 */
 volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
- 
+
+/* ===== 纵向过速保护（2026-12-10）=====
+ * 【问题】轮地打滑 20~40% 时轮速虚高 -> ds 虚高 -> LQR 判"跑太快"多给反向力矩
+ * -> 减速加深前倾 -> 轮子更轻、打滑更多，正反馈。
+ * 实测 emberprobe-live-20261210-212652.csv: ds 冲到 0.81, phi -0.02->-0.45 rad,
+ * 左右腿长差 3.9 cm, yaw 转 175 度后侧翻。
+ * 【为何不做打滑识别】转向残差 e_w 在直线打滑时恒约 0; 加速度残差静置底噪
+ * 0.23、打滑段 0.26 m/s^2 无法区分; IMU 积分速度 sigma=0.16 m/s 与打滑量同量级。
+ * 现有传感器无法可靠区分"打滑"与"真的跑这么快"。
+ * 【对策】只做过速保护: 超限持续 os_ticks 就把轮力矩缩到 os_scale, 让车靠自身
+ * 阻力退出打滑区, 而不是加大反向力矩与虚高速度对抗(那正是正反馈来源)。
+ * 判据双路: 绝对上限 os_vmax, 或超指令 os_ratio 倍加绝对余量 os_margin
+ * (余量同时防停车时 0*1.5=0 恒真导致的误触发)。相对判据还要求指令不低于
+ * os_vmin —— 无指令时"超出指令 50%"没有物理意义, 见下方 os_vmin 说明。
+ * 仅作用 PRS_DONE 平衡行驶, 起立各段与跳跃不参与; 削的是轮力矩不是腿
+ * (腿撑车高, 削腿直接塌)。 */
+volatile float    os_vmax   = 0.60f;    /* m/s, 绝对速度上限 */
+volatile float    os_ratio  = 1.5f;     /* 超指令倍率 */
+volatile float    os_margin = 0.10f;    /* m/s, 相对判据绝对余量兼停车防误触发 */
+volatile float    os_vmin   = 0.15f;    /* m/s, 相对判据的指令下限: 指令低于此值只认
+                                         * os_vmax 绝对上限。
+                                         * 2026-12-10 台架实测(223402.csv): 364 个
+                                         * os_active 样本中 326 个靠相对判据擦线触发,
+                                         * 最小触发 v_now 仅 0.103 —— 因为 vx=0 时阈值
+                                         * 退化成 os_margin=0.10。而站立平衡时轮子来回
+                                         * 转 0.1~0.3 m/s 是常态, 会被自己砍到 0.40 系数
+                                         * 搞失稳。加指令下限后无指令只认 0.60。 */
+volatile uint16_t os_ticks  = 100u;     /* 连续超限拍数 = 0.1 s @1kHz */
+volatile float    os_scale  = 0.40f;    /* 过速时轮力矩缩放系数 */
+volatile uint8_t  os_active = 0;        /* ep 观测: 1=正在削力 */
+volatile float    os_scale_now = 1.0f;  /* 本拍过速缩放系数(1=不削)，由 ChassisMotorOutput 与
+                                         * 打滑削减取 min，两处不相乘(相乘会叠到 0.12 失去驱动力) */
+
 /* ===== 陀螺Z零偏（2026-11-23 恢复 27ea99e 方案,IMU yaw 回归主源）=====
  * 零力态两段式自动标定(见 ChassisZeroForceEdge): 前 2s 固定窗口均值快速收敛,
  * 之后慢 EMA(τ≈10s) 跟踪温度漂移; |Gyro[2]|<0.05 rad/s 门限拒绝搬车污染。
@@ -135,7 +169,115 @@ volatile float l_front_zero = 0.0f, l_behind_zero = 0.0f;
 
 volatile float l_wheel_direction = -1.0f;
 
+/* ===== 打滑力矩削减参数（阶段B 2026-11-25, ep 在线可调）=====
+ * rho = 打滑程度 0~1, 只削"轮子转得比车体转向快"的那一侧, 另一侧保持原样。
+ * rho_max 不取 1.0: 完全归零会让该侧彻底失去平衡能力(轮端是该侧唯一的 s/ds 执行器),
+ *   保留一部分力矩让打滑缓解但平衡还在。
+ * w_sat 是 e_w 的饱和点: 残差达到该值即削到 rho_max, 之后不再加深。 */
+volatile float wheel_slip_rho_max = 0.70f;
+volatile float wheel_slip_w_sat   = 0.85f;
+
+/* 打滑检测总开关（ep 可调）。1 = 正常检测；0 = 不调用 Slip_Update，
+ * slip 恒 0，不冻结 s/ds（架空观察最原始轮速/EKF 输出时置 0）。
+ * 起立段另有门控: 只有 PRS_DONE 且 lift_top 才检测。
+ * 【2026-12-10】重新打开：与新增的纵向过速保护配套使用。
+ * 两者判据不重叠(本模块看左右轮差速 vs 陀螺Z，过速保护看速度绝对值)，
+ * 但动作都是削轮力矩，因此在 ChassisMotorOutput 里取 min 而不相乘。
+ * 注：ds 已由 state_ctrl_ds 接管为 EKF 输出，slip 冻结对其无效，不会锁死。 */
+volatile float slip_enable = 1.0f;
+
+/* 打滑/过速判据的门控旁路开关（ep 可改）。
+ * 1 = 跳过 PRS_DONE / lift_top 门控，架空台架专用: 架空时状态机到不了站立态，
+ *     两个判据跑不到，手拨轮子就观测不到入口。放开后起立各段也会削力。
+ * 0 = 正常门控，仅完全站起来(PRS_DONE 且 lift_top)才检测 —— 生产默认值。
+ * 【2026-12-10 收尾】架空验证已完成(见 data/emberprobe-live-20261210-223930.csv:
+ *   过速只在 v_now>0.60 且持续>100ms 时触发, 94ms 不触发/122ms 触发;
+ *   打滑 383 样本与 os_active 零重叠)，已恢复为 0。 */
+volatile uint8_t slip_gate_bypass = 0u;
+
 volatile Chassis_Dbg_s chassis_dbg; // 仅占RAM,供调试器观测
+
+/* ===== 车体姿态抖动统计（2026-12-09）=====
+ * 为什么必须在片上算: EP 实时曲线实测采样间隔 77~141 ms（约 10 Hz），
+ * 1 kHz 控制环里 5 Hz 以上的抖动会被欠采样混叠成假低频，根本读不出来。
+ * 这里在 1 kHz 的 ChassisDbgUpdate 里滑窗统计，EP 用 10 Hz 读结果就够了。
+ * 窗口 0.5 s: 幅值=峰峰值(度)，强度=去均值 RMS(度)，
+ *            频率=相对慢均值的过零次数/(2T)。
+ * 放 ChassisDbgUpdate 而不是 LQR 段，是为了零力态也能统计。
+ * 局限: 窗口 0.5 s 时最低可测频率约 1/T = 2 Hz，更慢的晃动要加长窗口。 */
+#define JITTER_WINDOW_TICKS 500u    /* 0.5 s @ 1 kHz */
+
+typedef struct
+{
+    float    vmin, vmax;
+    float    sum, sum_sq;
+    float    center;       /* 慢 EMA(τ≈0.5 s)，只当过零判据的基准 */
+    uint16_t cnt, cross;
+    uint8_t  last_sign, inited;
+} JitterWin_s;
+
+/* EP 直读结果，每 0.5 s 刷新一次 */
+volatile float jit_roll_p2p,  jit_roll_rms,  jit_roll_hz;   /* 侧倾: 度 / 度 / Hz */
+volatile float jit_pitch_p2p, jit_pitch_rms, jit_pitch_hz;  /* 俯仰: 度 / 度 / Hz */
+
+static JitterWin_s jit_roll_win, jit_pitch_win;
+
+/* 【2026-12-09 加】速度链抖动：验证 ds 通道高频噪声到底从哪来。
+ * 单位换 mm / mm/s（×1000）—— m 量级太小，EP 读数不好看；hz 不受缩放影响。
+ *   s_est : 补偿后位移（state_ctrl_s 接管时进 LQR 的 s）
+ *   v_est : 补偿后速度（state_ctrl_ds 接管时进 LQR 的 ds）← 本次怀疑对象
+ *   ds    : LQR 实际消费的 ds（关掉接管时就是纯轮速平均） */
+volatile float jit_s_est_p2p, jit_s_est_rms, jit_s_est_hz;  /* mm / mm / Hz */
+volatile float jit_v_est_p2p, jit_v_est_rms, jit_v_est_hz;  /* mm/s / mm/s / Hz */
+volatile float jit_ds_p2p,    jit_ds_rms,    jit_ds_hz;     /* mm/s / mm/s / Hz */
+
+/* 【2026-12-10 加】腿角速度抖动：测 DM 电机内部测速脏不脏。
+ * l_dtheta / r_dtheta = 0.5*(前髋转速 + 后髋转速)，来自电机 measure.velocity，
+ * 不经过差分、也没有任何滤波，直接作为 LQR 的 x[5] / x[7] 进力矩。
+ * 单位 °/s（×57.29578）：rad/s 数值太小，EP 曲线上看不出量级。 */
+volatile float jit_ldth_p2p, jit_ldth_rms, jit_ldth_hz;     /* °/s / °/s / Hz */
+volatile float jit_rdth_p2p, jit_rdth_rms, jit_rdth_hz;     /* °/s / °/s / Hz */
+
+static JitterWin_s jit_s_est_win, jit_v_est_win, jit_ds_win;
+static JitterWin_s jit_ldth_win, jit_rdth_win;
+
+static void JitterUpdate(JitterWin_s *w, float x,
+                         volatile float *p2p, volatile float *rms, volatile float *hz)
+{
+    if (!w->inited)
+    {
+        w->inited = 1u;
+        w->center = x;
+        w->vmin = w->vmax = x;
+        w->last_sign = (x >= w->center);
+    }
+    else
+    {
+        w->center += 0.002f * (x - w->center);      /* τ≈0.5 s */
+        const uint8_t sign = (x >= w->center);
+        if (sign != w->last_sign)
+            w->cross++;
+        w->last_sign = sign;
+        if (x < w->vmin) w->vmin = x;
+        if (x > w->vmax) w->vmax = x;
+    }
+    w->sum    += x;
+    w->sum_sq += x * x;
+
+    if (++w->cnt >= JITTER_WINDOW_TICKS)
+    {
+        const float inv  = 1.0f / (float)w->cnt;
+        const float mean = w->sum * inv;
+        const float var  = w->sum_sq * inv - mean * mean;
+        *p2p = w->vmax - w->vmin;
+        *rms = (var > 0.0f) ? sqrtf(var) : 0.0f;
+        *hz  = 0.5f * (float)w->cross * (1000.0f * inv);
+        w->cnt   = 0u;
+        w->cross = 0u;
+        w->sum = w->sum_sq = 0.0f;
+        w->vmin = w->vmax = x;
+    }
+}
 
 /* 刷新电机反馈调试量,符号与ChassisTask中的控制量保持一致 */
 static void ChassisDbgUpdate()
@@ -156,6 +298,15 @@ static void ChassisDbgUpdate()
     chassis_dbg.wheel_pos[1] = r_wheel_motor->measure.total_angle * d2r;
     chassis_dbg.wheel_vel[0] = -l_wheel_motor->measure.speed_aps * d2r;
     chassis_dbg.wheel_vel[1] = r_wheel_motor->measure.speed_aps * d2r;
+    /* 侧倾角直通：起立转向排查发现左右轮抓地可能不等，roll 是唯一未观测的
+     * 姿态量（该字段曾存在，调试量瘦身时删除，2026-12-09 恢复）。仅观测。 */
+    chassis_dbg.Roll = chassis_IMU_data->Roll;
+    /* 姿态抖动统计：EP 曲线约 10 Hz 读不到高频抖动，改在 1 kHz 域内算好再读。
+     * 放在这里(零力态提前 return 之前)是为了任何状态下都能统计。 */
+    JitterUpdate(&jit_roll_win,  chassis_IMU_data->Roll,
+                 &jit_roll_p2p,  &jit_roll_rms,  &jit_roll_hz);
+    JitterUpdate(&jit_pitch_win, chassis_IMU_data->Pitch,
+                 &jit_pitch_p2p, &jit_pitch_rms, &jit_pitch_hz);
 }
 
 void ChassisActuatorsInit(ChassisActuators_s *motors)
@@ -235,6 +386,8 @@ void ChassisInit()
 {
     chassis_IMU_data = INS_Init();
     GRF_Init(); /* GRF 地面反作用力观测器（手册第九章 T1） */
+    Slip_Init();  /* 打滑检测（阶段A: 只观测, 不修改任何控制量） */
+    State_Init(); /* 车体状态估计（state_comp = 0 时不接入控制） */
 
     chassis_cmd_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
 
@@ -486,9 +639,18 @@ static void ChassisCommandTargets(uint8_t protected_air_at_start,
     /* 遥控挡位腿长斜坡跟踪(2026-11-15): 目标<0.1=未配置(保持 rec_l_rise, 兼容
      * NONE 编译/未接遥控), 其余 clamp [0.15,0.40](K 带全覆盖上界, 高于机械底)。
      * 任一轮离地时暂停更换挡位目标，承载恢复后由现有腿长斜坡继续跟挡。 */
+    /* 【2026-11-23】跳跃执行中(蹲/蹬/收/落)腿长与目标全归跳跃状态机:
+     * 1) SW2 挡位斜坡停止跟踪, leg_len_cmd_ramp 冻结在起跳前挡位
+     *    (jump_input.return_length = leg_len_cmd_ramp, 落地自然回原高度);
+     * 2) 速度/转向目标清零并冻结 s_target —— 否则斜打左杆会同时产生 wz 和蹬伸。 */
+#if WHEELLEG_JUMP_ENABLE
+    const uint8_t jump_exec = (jump_ph != 0u);
+#else
+    const uint8_t jump_exec = 0u;
+#endif
     const float previous_switch_length = leg_len_cmd_ramp;
     switch_length_step = 0.0f; /* 文件级(态5 到顶沿读): 每拍置 0 语义同原局部变量 */
-    if (!protected_air_at_start)
+    if (!protected_air_at_start && !jump_exec)
     {
         float leg_len_cmd = chassis_cmd_recv.leg_length_target;
         if (leg_len_cmd < 0.1f)
@@ -540,7 +702,10 @@ static void ChassisCommandTargets(uint8_t protected_air_at_start,
     }
     if (drive)
     {
-        if (!protected_air_at_start && fabsf(chassis_cmd_recv.vx) > RC_DRIVE_ACTIVE_VX)
+        /* 【2026-11-23】跳跃执行中不收速度/转向: ds_target=0 且不刷新 s_target
+         * → 位置环冻结在起跳点, 原地起跳不溜; yaw_target 不积分 → 航向锁在起跳朝向。 */
+        if (!jump_exec && !protected_air_at_start &&
+            fabsf(chassis_cmd_recv.vx) > RC_DRIVE_ACTIVE_VX)
         {
             ten_targets.ds_target = chassis_cmd_recv.vx;
             ten_targets.s_target  = ten_balance_observe.s;
@@ -549,7 +714,7 @@ static void ChassisCommandTargets(uint8_t protected_air_at_start,
         {
             ten_targets.ds_target = 0.0f;
         }
-        if (!protected_air_at_start)
+        if (!jump_exec && !protected_air_at_start)
         {
             const int8_t spin_cmd = chassis_cmd_recv.spin_command;
             const uint8_t spin_active = spin_cmd != 0;
@@ -625,7 +790,7 @@ static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
             r_tb = cur_r;
             kp = rec_pd_kp; kd = rec_pd_kd; tp_max = rec_pd_tp_max;
         }
-        /* 阻尼项用机体系摆速：减去 balance.c 叠加的 dphi，消除世界系换算。
+        /* 阻尼项用机体系角速度(l_dtheta+Gyro[0], balance.c 里 l_dtheta 已减 Gyro[0]):
          * 位置项 θ_body 是体系量, 阻尼必须同坐标系 —— 顶升时 pitch 快速变化,
          * 世界系阻尼会引入额外力矩分量(外部审查实锤)。
          * 位置误差必须 wrap: 目标 cur/追赶目标是连续累计角(可超 ±π), θ_body 是
@@ -633,9 +798,9 @@ static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
          * 跳 2π: PD 钳位饱和 + 追逐目标在折返空间符号反转 → 腿持续飞转直到段
          * 超时(设计规范本就要求 wrap(目标−实测), 此前实现遗漏)。 */
         float lt4 = kp * rec_wrap_pi(l_tb - l_theta_body)
-                    - kd * (ten_balance_observe.l_dtheta - ten_balance_observe.dphi);
+                    - kd * (ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0]);
         float rt4 = kp * rec_wrap_pi(r_tb - r_theta_body)
-                    - kd * (ten_balance_observe.r_dtheta - ten_balance_observe.dphi);
+                    - kd * (ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0]);
         LIMIT_MIN_MAX(lt4, -tp_max, tp_max);
         LIMIT_MIN_MAX(rt4, -tp_max, tp_max);
         four_control_datas.l_Tp = lt4;
@@ -650,9 +815,9 @@ static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
          * 误差同样必须 wrap —— 过顶对齐后 cur 带 2π 累计偏移, 裸相减会让
          * "PD 支撑力"变成满钳位飞转力(见上方覆盖块注释)。 */
         float lt4 = rec_pd_kp * rec_wrap_pi(cur_l - l_theta_body)
-                    - rec_pd_kd * (ten_balance_observe.l_dtheta - ten_balance_observe.dphi);
+                    - rec_pd_kd * (ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0]);
         float rt4 = rec_pd_kp * rec_wrap_pi(cur_r - r_theta_body)
-                    - rec_pd_kd * (ten_balance_observe.r_dtheta - ten_balance_observe.dphi);
+                    - rec_pd_kd * (ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0]);
         LIMIT_MIN_MAX(lt4, -rec_pd_tp_max, rec_pd_tp_max);
         LIMIT_MIN_MAX(rt4, -rec_pd_tp_max, rec_pd_tp_max);
         four_control_datas.l_Tp = lt4 * (1.0f - rec2_ramp)
@@ -713,8 +878,30 @@ static void ChassisMotorOutput(uint8_t out_gate, const ten_balance_target *contr
     }
 
     DJIMotorInstance *const wheel_motor[2] = {l_wheel_motor, r_wheel_motor};
-    const float wheel_base[2] = {four_control_datas.l_Tw, four_control_datas.r_Tw};
+    float wheel_base[2] = {four_control_datas.l_Tw, four_control_datas.r_Tw};
     const float wheel_direction[2] = {l_wheel_direction, 1.0f};
+
+    /* ===== 轮力矩缩放: 打滑检测优先，未触发时才用过速保护 =====
+     * 判据A(平均速度过大且持续 0.1s) 对两侧同时生效，只能"整体降速"；
+     * 判据B(左右轮差速) 能定位到具体哪一侧在空转，更精确。
+     * 一旦 B 触发就【完全信任 B】: 只削空转那一侧、另一侧不削，同时不再叠加 A
+     * 的系数(两处叠加会双重削减导致失去驱动力)。B 不触发时才用 A。
+     * 两侧同速空转时差速≈0, B 天然看不到, 这时正好由 A 接管。 */
+    float wheel_scale[2] = {os_scale_now, os_scale_now};
+    if (slip_dbg.slip)
+    {
+        const float span = wheel_slip_w_sat - slip_w_soft;
+        float rho = (span > 0.01f) ? (slip_dbg.e_w - slip_w_soft) / span : 1.0f;
+        LIMIT_MIN_MAX(rho, 0.0f, 1.0f);
+        rho *= wheel_slip_rho_max;
+        wheel_scale[0] = 1.0f;
+        wheel_scale[1] = 1.0f;
+        /* w_wheel > w_imu = 轮子比车体转得多 = 该侧在空转 → 只削这一侧 */
+        wheel_scale[(slip_dbg.w_wheel >= slip_dbg.w_imu) ? 1 : 0] = 1.0f - rho;
+    }
+    wheel_base[0] *= wheel_scale[0];
+    wheel_base[1] *= wheel_scale[1];
+
     for (unsigned i = 0; i < 2; ++i)
     {
         chassis_dbg.wheel_ref_speed[i] = wheel_blocked[i] || !isfinite(wheel_speed[i]) ? 0.0f : wheel_speed[i];
@@ -730,6 +917,29 @@ static void ChassisMotorOutput(uint8_t out_gate, const ten_balance_target *contr
 void ChassisTask()
 {
     ChassisDbgUpdate();
+
+    /* ===== 打滑检测（阶段A: 只观测, 不修改输出）=====
+     * 输入取本拍刚刷新的电机反馈与 IMU, 与后面控制计算用的是同一份数据。
+     * wheel_vel[0] 已在 ChassisDbgUpdate 中按左轮方向取负, 与右轮同为"前进为正"。
+     * gyro_z 必须减零力态标定的 gyro_z_bias: 与下方 dyaw 同源, 否则陀螺静态零偏
+     * 会变成 e_w 的常值底噪, 吃掉 slip_w_soft 的可用余量(2026-11-25 首轮实测发现)。
+     * accel_x 传 0: INS_t 未对外暴露 MotionAccel_n, 且 slip_acc_en=0 时该通道
+     * 完全不参与判定（见 chassis_slip.h）。启用加速度判据前必须先补访问接口。 */
+    /* 【2026-12-05 起立段禁用】判据是"左右轮差速换算的角速度 vs IMU gyro_z",
+     * 只对直行/原地空转成立。起立升腿时腿在伸、车身自然前后移动、左右腿摆角
+     * 不对称(实测 0.06→0.17 rad), 两者必然对不上, 会把正常起立误判成打滑。
+     * 一旦触发, balance.c 的 slip 分支把 s 和 ds 一起冻结 -> LQR 丢掉唯一的
+     * 速度阻尼项(系数约 −2.29) -> 0.4s 内关节力矩从 ±15 涨到 −54 N·m、
+     * phi 从 +0.07 崩到 −0.6 rad 后倒地(2026-12-05 19:57 实测 CSV)。
+     * 只在"完全站起来"(PRS_DONE 且 lift_top) 才检测; 卡尔曼融合接入后再恢复。
+     * slip_enable 为总开关（默认 1）；需要架空观察原始速度时 ep 置 0。 */
+    if (slip_enable != 0.0f &&
+        (slip_gate_bypass != 0u || (prone_rec_state == PRS_DONE && lift_top)))
+        Slip_Update(chassis_dbg.wheel_vel[0], chassis_dbg.wheel_vel[1],
+                    chassis_IMU_data->Gyro[2] - gyro_z_bias, 0.0f, 0.001f);
+    else
+        Slip_Init();   /* slip_enable=0 或起立段: slip 恒 0, 不冻结 s/ds */
+
     /* 使能帧只在 DMMotorInit/DMMotorEnable 里发一次。原来在这里每 5ms 发两帧
      * DM_CMD_MOTOR_MODE，既占 CAN 带宽又打断 MIT 帧时序，已移除。 */
     SetPowerLimit(1000000.0f);   /* @Todo 接裁判系统后换成真实底盘功率 */
@@ -771,15 +981,13 @@ void ChassisTask()
         park_flip_confirm = 0;
     }
 
-    if (ChassisZeroForceEdge(hard_stop || chassis_park_state == CHASSIS_PARK_STOPPED,
-                            hard_stop || park_flip_confirm))
-        return;
+    const uint8_t zero_now = ChassisZeroForceEdge(hard_stop || chassis_park_state == CHASSIS_PARK_STOPPED,
+                                                 hard_stop || park_flip_confirm);
 
-    /* 恢复状态机共享计划量(文件级, 见文件头部): 每拍清零后各段写入 */
-    plan_l = plan_r = (LegFrictionPlan_s){0};
-    const float prev_len_l = ten_targets.l_leg_length_target;
-    const float prev_len_r = ten_targets.r_leg_length_target;
-
+    /* 【2026-12-03 台架观测】零力/停放态原先在这里直接 return，BalanceObserve 不跑，
+     * state_dbg 整体冻结 —— 架空编码器幻影实验（手掰腿、轮子扶住不转）拿不到数据。
+     * 现改为先刷新电机测量与车体观测，再按零力态早退；控制量已在上面的
+     * ChassisZeroForceEdge 里清零，零力态不出力。 */
     /* 用多圈展开后的连续位置；β 的整圈歧义在 *_Alpha_beta_calculate 里归一化 */
     float r_theta_f=r_front_8009_motor->measure.total_position;
     float r_theta_b=r_behind_8009_motor->measure.total_position;
@@ -800,7 +1008,77 @@ void ChassisTask()
     l_Alpha_beta_calculate(l_theta_f,l_theta_b,l_speed_f,l_speed_b,&l_leg);
     r_wheel_control(r_wheel_angle,r_wheel_w,&r_wheel);
     l_wheel_control(l_wheel_angle,l_wheel_w,&l_wheel);
+    /* 零力/停放期：观测照常刷新（state_dbg 可读），但 s/ds 冻结不出新值，
+     * 与改动前“零力期 BalanceObserve 不跑”对外表现一致。 */
+    balance_observe_freeze = zero_now;
     BalanceObserve(&ten_balance_observe);
+    /* 速度链抖动统计：必须放在 BalanceObserve 之后 —— 那时 balance.c 末尾
+     * 的接管块已执行完，s_est/v_est 和 LQR 实际消费的 ds 才是本拍最终值。
+     * 仍在零力提前 return 之前，所以停放/急停期间也能测到静止噪声底。
+     * ×1000 将 m、m/s 换成 mm、mm/s；hz 与缩放无关。 */
+    JitterUpdate(&jit_s_est_win, 1000.0f * state_dbg.s_est,
+                 &jit_s_est_p2p, &jit_s_est_rms, &jit_s_est_hz);
+    JitterUpdate(&jit_v_est_win, 1000.0f * state_dbg.v_est,
+                 &jit_v_est_p2p, &jit_v_est_rms, &jit_v_est_hz);
+    JitterUpdate(&jit_ds_win,    1000.0f * ten_balance_observe.ds,
+                 &jit_ds_p2p,    &jit_ds_rms,    &jit_ds_hz);
+    /* 【2026-12-10】腿角速度：与上面三个同窗口统计，方便直接比量级。
+     * 判据：若 hz 中位与 ds 同级（几 Hz）→ 干净，不必滤；
+     *       若像 v_est 一样 30 Hz 起步 → 说明 extdot 的噪声确实从这里来。 */
+    JitterUpdate(&jit_ldth_win, 57.29578f * ten_balance_observe.l_dtheta,
+                 &jit_ldth_p2p, &jit_ldth_rms, &jit_ldth_hz);
+    JitterUpdate(&jit_rdth_win, 57.29578f * ten_balance_observe.r_dtheta,
+                 &jit_rdth_p2p, &jit_rdth_rms, &jit_rdth_hz);
+
+    /* ===== 纵向过速保护（2026-12-10, 参数与依据见文件头 os_* 说明）=====
+     * 【必须放在零力早退之前】台架架空时 zero_now=1, 六个电机全停使能,
+     * 手拨轮子是唯一的"超速"来源。原位置在 LQR_calc 之后(早退下游),
+     * 台架永远测不到判据入口 —— 2026-12-10 22:26 实测 l_dx=0.886/0.920
+     * 平均 0.84 > os_vmax 0.60 且持续 200ms, os_active 却恒 0。
+     * 真车行驶 zero_now=0, 提前只是让 ChassisMotorOutput 少一拍滞后。
+     * 判据用【轮子本身的轮缘速度】而不是 ten_balance_observe.ds:
+     *   ds 已被 state_ctrl_ds 接管为 EKF 输出, 融合加速度计且带 0.24s 时间常数,
+     *   轮子空转时会被拉低, 测不出"轮子转得多快"。这里要判的是轮子超速。
+     * 取左右平均而不是取 max: 单侧空转把平均拖高时, 由打滑判据优先接管只削那一侧;
+     * 平均也超限说明两侧都快, 才是真的整体超速。
+     * 计数一脱离超限立即清零(退出要快, 避免卡在削力态)。 */
+    {
+        static uint16_t os_cnt = 0;
+        const float vx_cmd = fabsf(chassis_cmd_recv.vx);
+        const float v_now  = 0.5f * (fabsf(l_wheel.l_dx) + fabsf(r_wheel.r_dx));
+        /* 相对判据只在真有前进指令时才有意义: vx=0 时阈值退化成 os_margin
+         * (0.10 m/s), 而站立平衡时轮子来回转 0.1~0.3 m/s 是常态 —— 会把自己
+         * 砍到 os_scale 系数搞失稳(见文件头 os_vmin 实测数据)。
+         * 无指令时只认绝对上限 os_vmax。 */
+        const uint8_t over = (v_now > os_vmax) ||
+                             (vx_cmd >= os_vmin &&
+                              v_now > vx_cmd * os_ratio + os_margin);
+
+        if ((slip_gate_bypass != 0u || prone_rec_state == PRS_DONE) && over)
+        {
+            if (os_cnt < 0xFFFFu)
+            {
+                os_cnt++;
+            }
+        }
+        else
+        {
+            os_cnt = 0;
+        }
+
+        os_active = (os_cnt >= os_ticks) ? 1u : 0u;
+        /* 只输出缩放系数：真正削力在 ChassisMotorOutput 里与打滑削减取 min。
+         * 不在这里直接改 four_control_datas，否则会和阶段B 的 slip 削减串联相乘。 */
+        os_scale_now = os_active ? os_scale : 1.0f;
+    }
+
+    if (zero_now)
+        return;
+
+    /* 恢复状态机共享计划量(文件级, 见文件头部): 每拍清零后各段写入 */
+    plan_l = plan_r = (LegFrictionPlan_s){0};
+    const float prev_len_l = ten_targets.l_leg_length_target;
+    const float prev_len_r = ten_targets.r_leg_length_target;
 
     /* 陀螺Z零偏修正(2026-11-23 恢复 27ea99e):零力态标定的 gyro_z_bias 从
      * yaw/dyaw 中扣除。yaw 用增量积分(wrap 处理跨 ±180°),使能沿对齐;
@@ -851,10 +1129,20 @@ void ChassisTask()
     /* ===== 态1~5: 统一恢复流程与 T3 监控均已移入 chassis_recovery.c ===== */
 
     /* S5 还包含起立收尾，升腿与重锚完成、两侧基础摆角为零后才接收开窗请求。 */
+    /* 【2026-11-23】跳跃期间禁用台阶模块。
+     * 台阶模块激活时会置 step_leg_mask, 而跳跃的腿力输出在
+     *   `if (!(step_leg_mask & GRF_AIR_LEFT)) four_control_datas.l_Tleg = jump_force[0] - dF_roll;`
+     * 里被整条跳过 —— 跳一半被台阶模块接管单腿, 直接就是单腿落地。 */
+#if WHEELLEG_JUMP_ENABLE
+    const uint8_t jump_active = (jump_ph != 0u);
+#else
+    const uint8_t jump_active = 0u;
+#endif
     const uint8_t step_window_allowed =
         !was_retracting && prone_rec_state == PRS_DONE && lift_top && rec6_anchor &&
         fabsf(rec_tht_l) <= 0.01f && fabsf(rec_tht_r) <= 0.01f &&
-        chassis_cmd_recv.chassis_mode == CHASSIS_WHEELLEG_DRIVE;
+        chassis_cmd_recv.chassis_mode == CHASSIS_WHEELLEG_DRIVE &&
+        !jump_active;
     const uint32_t now_ms = HAL_GetTick();
 
     if (!step_window_allowed ||
@@ -941,6 +1229,10 @@ void ChassisTask()
         .airborne = GRF_Airborne(),
         .can_start = lift_top && rec6_anchor &&
                      fabsf(rec_tht_l) <= 0.01f && fabsf(rec_tht_r) <= 0.01f,
+        /* 【2026-11-23】SW2 挡位必须在 0.25m 中位才允许起跳。
+         * 蹲伏下限 0.15 / 蹬伸上限 0.43 都按 0.25 站高标定(见 chassis_jump.h)。 */
+        .start_allowed = fabsf(chassis_cmd_recv.leg_length_target - JUMP_START_LENGTH)
+                         < JUMP_START_TOL,
     };
     ChassisJumpReference_s jump_ref = {0};
     if (!was_retracting && prone_rec_state == PRS_DONE)
@@ -950,11 +1242,12 @@ void ChassisTask()
         if (jump_ref.restart_lift)
             lift_anchor = lift_top = 0;
 
-        if (jump_ref.length_target > 0.0f)
+        if (jump_ref.length_target[0] > 0.0f)
         {
-            /* 跳跃的收腿与落地按相位给参考，左右离地位只决定各轮的输出。 */
-            ten_targets.l_leg_length_target = jump_ref.length_target;
-            ten_targets.r_leg_length_target = jump_ref.length_target;
+            /* 跳跃的收腿与落地按相位给参考，左右离地位只决定各轮的输出。
+             * v16: 收腿段左右目标各自独立，其余相位两值相同。 */
+            ten_targets.l_leg_length_target = jump_ref.length_target[0];
+            ten_targets.r_leg_length_target = jump_ref.length_target[1];
             plan_l.length_step = plan_r.length_step = jump_ref.length_step;
         }
         feedback.wheel_theta_scale = jump_ref.wheel_theta_scale;
@@ -995,7 +1288,8 @@ void ChassisTask()
                            fabsf(pitch_rad) <= REC_UPRIGHT_PITCH_RAD &&
                            fabsf(roll_rad) <= REC_UPRIGHT_ROLL_RAD
 #if WHEELLEG_JUMP_ENABLE
-                           && !jump_ref.active && jump_ref.length_target <= 0.0f
+                           && !jump_ref.active && jump_ref.length_target[0] <= 0.0f &&
+                           jump_ref.length_target[1] <= 0.0f
 #endif
                            ,
             .feedback_ready = ChassisParkFeedbackReady(),
@@ -1048,7 +1342,7 @@ void ChassisTask()
             step_targets.l_leg_length_target = step_leg_motion[0].length_target;
             step_targets.l_theta_target = step_leg_motion[0].theta_body_target - pitch_rad;
             step_targets.l_dtheta_target = (step_arc_selected ? step_plan_l.theta_speed : 0.0f)
-                                         + ten_balance_observe.dphi;
+                                         - chassis_IMU_data->Gyro[0];
             plan_l = step_plan_l;
         }
         if ((step_leg_mask & GRF_AIR_RIGHT) && step_leg_motion[1].length_target > 0.0f)
@@ -1057,7 +1351,7 @@ void ChassisTask()
             step_targets.r_leg_length_target = step_leg_motion[1].length_target;
             step_targets.r_theta_target = step_leg_motion[1].theta_body_target - pitch_rad;
             step_targets.r_dtheta_target = (step_arc_selected ? step_plan_r.theta_speed : 0.0f)
-                                         + ten_balance_observe.dphi;
+                                         - chassis_IMU_data->Gyro[0];
             plan_r = step_plan_r;
         }
         control_targets = &step_targets;
@@ -1093,6 +1387,10 @@ void ChassisTask()
 
     LQR_calc(&ten_balance_observe, &balance_ref, control_targets,
              wheel_block_mask, step_ref_mask, &feedback, &four_control_datas);
+
+    /* 纵向过速保护判据已前移到零力早退之前(见 ChassisTask 上方 JitterUpdate 之后),
+     * 原因与台架教训见该处注释。这里的 os_scale_now 由那段每拍算好。 */
+
 #if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_POSITION_HOLD
     if (feedback.position_deadband > 0.0f && prone_rec_state == PRS_DONE &&
         !step_leg_mask && !wheel_block_mask && !drive)
@@ -1167,9 +1465,27 @@ void ChassisTask()
         grav_ff = LEG_GRAVITY_FF;
     if (prone_rec_state == PRS_LQR_RAMP)
         dF_roll *= rec2_ramp;   /* roll 补偿同随斜坡渐入 */
+    /* 【2026-11-23】跳跃三相位(蹲伏/蹬伸/收腿)里 dF_roll 必须关掉:
+     *   dF_roll 是【位置级】执行器(改腿长->改姿态), 比轮子的差速力矩慢一个量级。
+     *   地面上只要有轮子可用, roll 就该交给轮子; 腿的差模只在自起流程(轮子未接管)
+     *   才有意义。跳跃三相位里腿的输出已被主任务占满, 再塞 ±129N 差模必然变成腿长差。
+     * 【空中(JP_SHRINK)必须关的硬理由】
+     *   离地后没有地面反力, 腿上的差模力是纯内力 -> 对机身姿态贡献【严格为零】,
+     *   只会把两条腿撕开(实测"超级剪刀脚")。禁用它损失零控制能力, 只除一个纯扰动源。 */
+#if WHEELLEG_JUMP_ENABLE
+    if (jump_ref.suppress_roll_comp)
+        dF_roll = 0.0f;
+#endif
     /* 摆动侧用现有悬空腿长控制，保留另一侧的承重前馈。 */
     if (wheel_block_mask)
         dF_roll = 0.0f;
+    /* 【2026-12-08 加限幅】roll_kp=400/roll_kd=20，Roll 3°(0.052rad) 就给 21 N，
+     * 再加 Gyro 项轻易到 ±40 N。2026-12-05 起立数据反算实测差模 -19.8~+29.5 N，
+     * 而 l_pid_out 只钳 ±60 N，dF_roll 直接顶穿 Tleg 上下限（实测 l_Tleg 峰 76.1、
+     * r_Tleg 峰 84.8，超 ±60 的时间分别占 4.0% / 7.7%），也是左右腿长分裂的主因。
+     * 11-23 备份(base chassis.c.bak-20261123:2892)本有这句，迁移时丢失。
+     * 上限取 rec_push_max(60 N) 与腿长 PD 同量级：超过它就是纯差模扰动，不是纠偏。 */
+    LIMIT_MIN_MAX(dF_roll, -rec_push_max, rec_push_max);
     four_control_datas.l_Tleg = (wheel_block_l ? 0.0f : grav_ff) + l_pid_out - dF_roll;
     four_control_datas.r_Tleg = (wheel_block_r ? 0.0f : grav_ff) + r_pid_out + dF_roll;
 #if WHEELLEG_JUMP_ENABLE

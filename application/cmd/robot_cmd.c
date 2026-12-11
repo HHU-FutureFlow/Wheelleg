@@ -49,7 +49,10 @@ static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
 static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
 #if WHEELLEG_REMOTE_HAS_RC || WHEELLEG_REMOTE_HAS_VT02
-static uint8_t rc_stopped;
+/* 【2026-12-04】默认失能：上电后必须先见到 SWA 上挡再下拨才使能。
+ * 这样遥控未开、未收到任何指令前电机一律不出力，但底盘仍跑观测链，
+ * 平衡变量、卡尔曼、EP 读数全部正常。 */
+static uint8_t rc_stopped = 1u;
 static uint8_t mouse_key_stopped;
 #endif
 
@@ -244,15 +247,25 @@ static uint8_t RemoteControlRead(RC_ctrl_t *input)
 
 static void RemoteStopSwitch(const RC_ctrl_t *input, uint8_t online)
 {
+    static uint8_t swa_armed;   /* 见过 SWA 上挡一次，才允许下拨使能 */
+
     if (!online)
         return;
 
-    if (switch_is_down(input->rc.switch_right))
-        rc_stopped = 1u;
-    else if (switch_is_up(input->rc.switch_right) && rc_stopped)
+    /* 【2026-12-04】SWA（CH7/SW0）改为纯电机使能开关：
+     *   上拨 = 失能（零力，不动腿）；下拨 = 使能。
+     * 原来"下拨=急停"会让底盘先收腿再停，台架调参时太碍事。
+     * 使能必须先"见过上挡"再下拨：上电时拨杆若正停在下挡，不会直接使能，
+     * 与 leg_gear_armed（SW2 先经中挡才接管腿长）同一套防误触思路。
+     * 失能只置 rc_stopped，下游不再下发收腿指令（见文件末尾），腿保持原姿态。 */
+    if (switch_is_up(input->rc.switch_right))
     {
-        /* 已锁存过下挡才允许用 SW0 上挡解除键鼠急停。 */
-        rc_stopped = 0u;
+        swa_armed  = 1u;
+        rc_stopped = 1u;
+    }
+    else if (switch_is_down(input->rc.switch_right) && swa_armed)
+    {
+        rc_stopped        = 0u;
         mouse_key_stopped = 0u;
     }
 }
@@ -459,14 +472,15 @@ static void ChassisControlSet(void)
 #endif
 
 #if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_SBUS
-    /* SW0 下挡及其掉线锁存独立于行驶模式，只有在线上拨才释放。 */
-    if (rc_stopped)
-        chassis_cmd_send.park_command = rc_online ? CHASSIS_PARK_REQUEST
-                                                   : CHASSIS_PARK_LINK_LOST;
-    if (mouse_key_stopped)
-#else
-    if (rc_stopped || mouse_key_stopped)
+    /* 【2026-12-04】SWA 失能不再触发收腿停放（park_command 保持 CHASSIS_PARK_RUN），
+     * 改为直接零力。掉线仍按 LINK_LOST 处理，保留原有掉线保护。
+     * ⚠ 下面的零力判定必须显式带上 rc_stopped：原代码 SBUS 分支只判
+     * mouse_key_stopped，靠 park_command=PARK_REQUEST 走"收腿→STOPPED"间接零力；
+     * 删掉收腿后如果不加 rc_stopped，SWA 上拨就完全失效（2026-12-04 实测踩到）。 */
+    if (rc_stopped && !rc_online)
+        chassis_cmd_send.park_command = CHASSIS_PARK_LINK_LOST;
 #endif
+    if (rc_stopped || mouse_key_stopped)
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
 #endif
 }
