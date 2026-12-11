@@ -48,7 +48,9 @@ extern volatile float l_wheel_direction;
  * LEG_VEL_LPF(Ldot 低通系数)已迁 chassis_utils.h(随 LegVelEst)。 */
 extern volatile float leg_kp_pos;   /* N/m, 原 800 */
 extern volatile float leg_kv_vel;   /* N/(m/s), 原 100 */
-extern volatile float leg_theta_offset_rad; /* rad, 默认 0，正常平衡时两腿共用 */
+extern volatile float leg_theta_offset_rad;             /* rad，25 cm 共用基准，默认 -0.07 */
+extern volatile float leg_theta_offset_short_delta_rad; /* rad，15 cm 相对基准，默认 -0.03 */
+extern volatile float leg_theta_offset_long_delta_rad;  /* rad，35 cm 相对基准，默认 +0.01 */
 
 /* Roll 补偿（手册 §8.2，符号按本机 IMU 实测定）：
  * ΔF = ROLL_KP*(-roll) - ROLL_KD*gyro[1]，右腿 += ΔF，左腿 -= ΔF。

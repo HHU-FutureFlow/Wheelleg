@@ -217,6 +217,10 @@ static void RemoteControlSet(const RC_ctrl_t *input)
     /* 转向取反的原因: 摇杆左推解析为负值(FlySky/DT7 同为右推=+),
      * 而 LQR 约定 yaw 左转为正(LQR.c 列序注释),取反后左推=wz>0=左转。 */
 
+    /* 回中判沿使用未滤波的死区结果，保留速度低通的减速过程。 */
+    chassis_cmd_send.rc_forward = vx_cmd == 0.0f ? CHASSIS_RC_FORWARD_CENTERED
+                                                : CHASSIS_RC_FORWARD_DEFLECTED;
+
     /* 一阶低通,柔化推杆冲击 */
     vx_cmd_lpf += RC_CMD_LPF_ALPHA * (vx_cmd - vx_cmd_lpf);
     wz_cmd_lpf += RC_CMD_LPF_ALPHA * (wz_cmd - wz_cmd_lpf);
@@ -415,6 +419,7 @@ static void ChassisControlSet(void)
 {
     chassis_cmd_send.jump_command = CHASSIS_JUMP_CANCEL;
     chassis_cmd_send.park_command = CHASSIS_PARK_RUN;
+    chassis_cmd_send.rc_forward = CHASSIS_RC_FORWARD_INACTIVE;
     chassis_cmd_send.vx = 0.0f;
     chassis_cmd_send.vy = 0.0f;
     chassis_cmd_send.wz = 0.0f;

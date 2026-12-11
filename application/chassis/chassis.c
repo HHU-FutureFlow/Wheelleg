@@ -38,6 +38,7 @@ volatile LegFrictionPlan_s plan_l = {0}, plan_r = {0};
 static Subscriber_t *chassis_cmd_sub;
 static Chassis_Ctrl_Cmd_s chassis_cmd_recv;
 #define RC_DRIVE_ACTIVE_VX 0.02f /* m/s, |vx|低于此视为松杆→定点 */
+#define RC_STOP_ANCHOR_SPEED 0.02f /* m/s，2026-11-26 日志中首个位移峰 |ds| <= 0.017；新行为待实车 */
 #define STEP_COLLISION_WINDOW_MS 15000u /* SW1 单次检测窗口，修改源码后重新编译 */
 
 /* ===== 偏航观测来源（2026-11-23 回换 IMU 世界航向 + 陀螺Z零偏标定）=====
@@ -61,10 +62,12 @@ static Chassis_Ctrl_Cmd_s chassis_cmd_recv;
  * 低频晃动→roll_kp 降到 250。 */
 volatile float leg_kp_pos = 1600.0f;    /* N/m, 腿长位置刚度 */
 volatile float leg_kv_vel = 200.0f;     /* N/(m/s), 腿长轴向阻尼 */
-volatile float leg_theta_offset_rad = -0.07f; /* rad, 负值使两轮目标后摆 */
+volatile float leg_theta_offset_rad = -0.07f; /* rad，25 cm 基准，负值使两轮目标后摆 */
+volatile float leg_theta_offset_short_delta_rad = -0.03f; /* rad，15 cm 相对基准，初值待实车 */
+volatile float leg_theta_offset_long_delta_rad = +0.01f;  /* rad，35 cm 相对基准，初值待实车 */
 volatile float roll_kp    = 400.0f;     /* N/rad, roll 补偿刚度 */
 volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
-
+ 
 /* ===== 陀螺Z零偏（2026-11-23 恢复 27ea99e 方案,IMU yaw 回归主源）=====
  * 零力态两段式自动标定(见 ChassisZeroForceEdge): 前 2s 固定窗口均值快速收敛,
  * 之后慢 EMA(τ≈10s) 跟踪温度漂移; |Gyro[2]|<0.05 rad/s 门限拒绝搬车污染。
@@ -91,7 +94,7 @@ volatile float spin_wz = 6.0f; /* rad/s, 陀螺转速幅值(左转正); 低值�
  * 验证过的 0.25), 双腿到顶沿重锚 ramp 防阶跃, 之后平衡/行驶/锁定的维持目标由挡位
  * 接管。态1~4/6/7 恢复流程不接。LQR K 带按实测腿长自动切换(0.15~0.40 全覆盖)。 */
 volatile float leg_len_cmd_ramp = 0.25f;   /* m, 挡位腿长斜坡当前值(ep 可读) */
-volatile float leg_switch_rate  = 0.0002f; /* m/tick = 5cm/s @1kHz, 挡位切换斜率 */
+volatile float leg_switch_rate  = 0.0005f; /* m/tick = 5cm/s @1kHz, 挡位切换斜率 */
 /* 挡位斜坡本拍增量: 挡位块每拍置 0 后按斜坡计算, 态5 到顶沿接管时读(recovery extern) */
 float switch_length_step = 0.0f;
 volatile float dbg_len_l = 0.25f, dbg_len_r = 0.25f; /* ep 读: 状态机当前腿长目标 */
@@ -305,6 +308,8 @@ static uint8_t drive_last = 0; /* 行驶模式锁存,零力恢复时置0强制�
 static uint8_t standing_last = 0; /* 站立测试模式锁存,进入沿锚定 yaw */
 static uint8_t lock_last = 0;     /* 锁定模式锁存,进入沿冻结 s/yaw 目标 */
 static uint8_t spin_last = 0;     /* 小陀螺锁存: 开/关沿重锚 yaw_target(防旧目标残差/回转) */
+static uint8_t rc_forward_last;
+static uint8_t stop_anchor_pending;
 /* 陀螺Z零偏标定状态 + 去零偏 yaw 积分状态(2026-11-23 恢复 27ea99e) */
 static float bias_ema = 0.0f;      /* 标定内部 EMA 值(ep 读 gyro_z_bias 即可) */
 static uint16_t calib_cnt = 0;     /* 快采窗口已采拍数 */
@@ -348,6 +353,8 @@ static uint8_t ChassisZeroForceEdge(uint8_t zero_force, uint8_t confirm_recovery
             position_integral = 0.0f;
 #endif
             last_wheel_block_mask = 0;
+            rc_forward_last = CHASSIS_RC_FORWARD_INACTIVE;
+            stop_anchor_pending = 0u;
             gyro_z_calib_stage = 0; /* 零力进入沿:重启快采窗口 */
         }
         else
@@ -431,6 +438,41 @@ static uint8_t ChassisParkFeedbackReady(void)
            isfinite(chassis_IMU_data->Pitch) && isfinite(chassis_IMU_data->Roll) &&
            isfinite(chassis_IMU_data->Yaw) && isfinite(chassis_IMU_data->Gyro[0]) &&
            isfinite(chassis_IMU_data->Gyro[1]) && isfinite(chassis_IMU_data->Gyro[2]);
+}
+
+/* 随实际腿长插值，避免换挡或切 K 时共用摆角参考阶跃。 */
+static float ChassisLegThetaOffset(float length)
+{
+    const float base = leg_theta_offset_rad;
+    if (!isfinite(length))
+        return base;
+
+    LIMIT_MIN_MAX(length, 0.15f, 0.35f);
+    if (length < 0.25f)
+        return base + leg_theta_offset_short_delta_rad * ((0.25f - length) / (0.25f - 0.15f));
+
+    return base + leg_theta_offset_long_delta_rad * ((length - 0.25f) / (0.35f - 0.25f));
+}
+
+/* 现有位置反馈参与减速，首次近零速时改为保持实际停车点。 */
+static void ChassisUpdateStopAnchor(uint8_t allowed)
+{
+    const uint8_t rc_forward = allowed ? chassis_cmd_recv.rc_forward : CHASSIS_RC_FORWARD_INACTIVE;
+
+    if (rc_forward != CHASSIS_RC_FORWARD_CENTERED)
+        stop_anchor_pending = 0u;
+    else if (rc_forward_last == CHASSIS_RC_FORWARD_DEFLECTED)
+        stop_anchor_pending = 1u;
+    rc_forward_last = rc_forward;
+
+    /* 等指令低通尾段结束再锚定，避免下一拍行驶分支覆盖目标。 */
+    if (stop_anchor_pending && ten_targets.ds_target == 0.0f &&
+        fabsf(ten_balance_observe.ds) <= RC_STOP_ANCHOR_SPEED &&
+        isfinite(ten_balance_observe.s))
+    {
+        ten_targets.s_target = ten_balance_observe.s;
+        stop_anchor_pending = 0u;
+    }
 }
 
 /* ===== 挡位斜坡 + 遥控目标生成 =====
@@ -1023,9 +1065,6 @@ void ChassisTask()
     dbg_len_l = control_targets->l_leg_length_target;
     dbg_len_r = control_targets->r_leg_length_target;
 
-    /* EP 每拍只取一次偏置，两侧同时生效，避免调参时引入左右摆角差。 */
-    ten_balance_target balance_ref = ten_targets;
-    const float theta_offset = leg_theta_offset_rad;
     const uint8_t normal_balance =
         prone_rec_state == PRS_DONE && lift_top && rec6_anchor &&
         fabsf(rec_tht_l) <= 0.01f && fabsf(rec_tht_r) <= 0.01f &&
@@ -1037,8 +1076,17 @@ void ChassisTask()
 #endif
         ;
 
-    if (normal_balance && theta_offset != 0.0f)
+    ChassisUpdateStopAnchor(normal_balance && drive &&
+                            chassis_park_state == CHASSIS_PARK_IDLE &&
+                            chassis_cmd_recv.spin_command == 0);
+
+    /* 两侧共用一个插值结果，避免调参时引入左右摆角差。 */
+    ten_balance_target balance_ref = ten_targets;
+    if (normal_balance)
     {
+        const float length_avg = 0.5f * (ten_balance_observe.l_leg_length +
+                                        ten_balance_observe.r_leg_length);
+        const float theta_offset = ChassisLegThetaOffset(length_avg);
         balance_ref.l_theta_target += theta_offset;
         balance_ref.r_theta_target += theta_offset;
     }

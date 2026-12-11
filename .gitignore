@@ -72,3 +72,18 @@ __pycache__/
 
 # Agent working memory (local-only; AGENTS.md keeps the paths as handover entries)
 .agents/memory/
+
+# Local EmberProbe plugin and raw captures
+/.agents/skills/_emberprobe/
+/.agents/skills/mcu-chip-info/
+/.agents/skills/mcu-config/
+/.agents/skills/mcu-cubemx/
+/.agents/skills/mcu-debug-control/
+/.agents/skills/mcu-elf-analyze/
+/.agents/skills/mcu-fault-analyzer/
+/.agents/skills/mcu-flash/
+/.agents/skills/mcu-peripheral-debug/
+/.agents/skills/mcu-rtos/
+/.agents/skills/mcu-rtt/
+/.agents/skills/mcu-variables/
+/emberprobe-live-*.csv
