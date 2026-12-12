@@ -7,11 +7,11 @@
 | 文件 | 职责 |
 | --- | --- |
 | `chassis.c/.h` | 主任务调度骨架：cmd 接收、零力门与停放仲裁、挡位斜坡+IMU 航向修正+遥控目标生成、观测组装、台阶开窗协调、LQR 调用、恢复段输出覆盖、腿长力+roll 补偿、电机输出；`ChassisTask()` 为按序调度 |
-| `chassis_park.c/.h` | SBUS SW0 平衡收腿、实测到位及超时判定，零力后由恢复状态机重新判姿 |
+| `chassis_park.c/.h` | SWA 停放时生成双腿收短参考，处理到位、取消、异常撤力与恢复 |
 | `chassis_recovery.c/.h` | 统一恢复状态机 S0~S7（起立/折叠快转/翻身）+ T3 翻倒保护 + 全部 rec 前缀/prot 前缀可调参数；零力沿经 `Recovery_Notify*`、台阶接管经 `Recovery_StepTakeover` 接入 |
 | `chassis_step_leg.c/.h` | 接触式上台阶单腿动作状态机。高档走髋系弧线，中低档走后摆、收腿、回摆，最后逐侧检查就绪 |
 | `chassis_friction.c/.h` | 关节/轮摩擦前馈：候选力矩表、tanh 模型宏、`JointReferenceSpeed`（腿长增量→关节参考速度）、`MotorTorqueWithFriction`（限幅合成） |
-| `chassis_utils.c/.h` | `rec_wrap_pi`（角度 wrap，static inline）、`LegVelEst`（500Hz 反馈分隔拍归一 Ldot 估计）、`ChaseReferenceSpeed`（追赶参考速度） |
+| `chassis_utils.c/.h` | `LegVelEst`（500Hz 反馈分隔拍归一 Ldot 估计）、`ChaseReferenceSpeed`（追赶参考速度） |
 | `chassis_jump.c/.h` | 跳跃状态机（默认关闭，`WHEELLEG_JUMP_ENABLE`） |
 | `grf_observer.c/.h` | GRF 地面反力观测与接地/悬空判定 |
 | `step_collision.c/.h` | 台阶碰撞检测（SW1 开窗） |
@@ -41,13 +41,51 @@
 
 新增一个app balance_chassis
 
-## SW0 收腿零力
+## SWA 受控停放与使能
 
-普通 SBUS 固件中，SW0 下拨停止接收行驶和跳跃指令。底盘在已完成起立、双轮由平衡 LQR 控制且无其他动作接管时保持 LQR 平衡，锚定当前位置和航向，从实测腿长以默认 0.20 m/s 收向 0.13 m。两腿实测均 ≤0.14 m 连续 500 ms 后，当拍六电机进入零力。最多等 3 s。反馈失效、失去平衡条件（含超出 S0 的直立姿态范围）或 SW0 下挡期间遥控掉线时提前零力。上电或尚未完成平衡时拨到下挡，直接零力。
+**普通 SBUS 固件运行中上拨 SWA（SW0、CH7）请求停放。收腿期间六电机仍可出力。** 上电先在线见到上挡，再下拨才允许使能。初始上挡保持零力，不会自动起身或主动收腿。SW3 单独控制行驶许可。
 
-SW0 有效上拨后，底盘在电机反馈有效时从 S0 重新判姿并走原有起立路线。收腿途中上拨且仍处于平衡时，取消撤力，从实测腿长接回 S5。若在已经进入 S7 翻身等待后下拨再上拨，沿用原有确认动作。参数和实车落姿待验。
+[RemoteStopSwitch](../cmd/robot_cmd.c) 记录停放意图，ChassisControlSet 持续发布 CHASSIS_PARK_REQUEST。停放时不接受新的行驶、跳跃或触阶操作。底盘已完成起立且具备姿态、承载和反馈条件时，[ChassisPark_Update](chassis_park.c) 按默认 0.20 m/s 向 0.13 m 收短双腿，保留平衡。两侧实测均不高于 0.14 m 并连续保持 500 拍后撤力。判据只检查腿长与时间，不能保证机身已触地。
 
-操作只需遥控器。EP 可读取 `chassis_park_state`（0 常规、1 收腿、2 零力）及 `chassis_park_result`（取值见 `chassis_park.h`）观察过程。SW0 在正常平衡时下拨会继续出力收腿。
+- 收腿中下拨且平衡、反馈仍有效，取消停放。从已撤力的停放状态下拨，需要反馈就绪才恢复。翻身等待保留原确认逻辑。
+- 不具备收腿条件、反馈失效、平衡丢失、停放中遥控离线或超过 3 s，可能直接撤力。使能行驶期间遥控离线仍按原有 VT‑02 仲裁或站立锁定处理。
+- EP 查看 chassis_park_state（0 空闲、1 收腿、2 停放锁存）、chassis_park_result、双腿实测与参考值、六路输出。台架调试保留独立入口。
+
+## 反馈计算与使用范围
+
+| 配置 | 使用的反馈计算 |
+| --- | --- |
+| 普通固件 | 恢复段角度 PD 与交接混合、正常腿长 PD、横滚差动轴向力、悬空及登阶摆矩 PD |
+| 可选分支 | 跳跃各阶段使用速度参考和条件积分。常态位置保持和腿速保持有各自的编译开关 |
+| 台架调试 | 伴随关节保持、大腿预定位与保持、虚拟腿定位、小腿摆位和悬空登阶演示。调试任务不执行普通底盘任务 |
+
+### 选择控制器入口
+
+[controller.h](../../modules/algorithm/controller.h) 的两个入口使用相同的 PIDInstance。已有电机闭环继续调用 PIDCalculate，由 DWT 计时和差分。已有腿速或陀螺速度反馈时用 PIDCalculateWithRate，速度误差按目标减实测计算，位置误差为零时仍有阻尼。
+
+```c
+// 在初始化时执行一次。每个独立反馈环各用一个实例。
+static PIDInstance leg;
+PID_Init_Config_s config = {.Kp = leg_kp_pos, .Kd = leg_kv_vel, .MaxOut = LEG_PID_OUT_MAX};
+PIDInit(&leg, &config);
+leg.dt = CHASSIS_TICK_S;
+
+// 周期调用。需要在线整定的增益继续从原 EP 变量读取。
+leg.Kp = leg_kp_pos;
+leg.Kd = leg_kv_vel;
+leg.MaxOut = limit;
+float force = PIDCalculateWithRate(&leg, length, target_length, speed, target_speed);
+```
+
+- 额外的积分或滤波需要提供以秒为单位的 dt。外部速度入口的 IntegralLimit 大于零时单独限制积分，MaxOut 限制合成值。IntegralFrozen 只暂停累加，PIDSetIntegral 可预置或清零积分。PIDReset 保留配置和周期，清空历史、冻结标志与 Bias。
+- 回绕角误差由应用按坐标系处理。方向、重力前馈、模式切换和交接混合仍在应用层。横滚在恢复比例缩放后限幅。跳跃与台架保持各自的积分状态。
+- [user_lib.h](../../modules/algorithm/user_lib.h) 提供 LowPassStep、WrapPi、WrapAngleFrom 和 FloatIsFinite。位置软死区保留在 LQR_PositionError。
+- [balance.c](balance.c) 的 LegForwardKinematics 一次返回腿长与摆角。[VMC.c](VMC.c) 内部复用 LegLengthJacobian。GRF 的估算式仍独立，原因见[已知问题](../../.Doc/KNOWN-ISSUES.md)。
+- [motor_def.h](../../modules/motor/motor_def.h) 集中电机编解码与三环初始化。C 板实例直接用 calloc，并沿用各注册入口的失败处理。
+
+在仓库根目录运行 `python tests/run_control_tests.py`，使用主机 GCC 验证控制算法，测试替代了硬件和时钟输入。
+
+2026-12-12 清理了已停用的摆角拉平环。原额外摆矩与 LQR 作用在同一通道，2026-11-23 已取消使能。此次保留横滚轴向力、腿长共用摆角偏置、主动摆腿参考和跳跃阶段门控。
 
 ## 正常平衡与 LESO
 
@@ -105,12 +143,12 @@ EP 记录 `step_collision_dbg.hit_mask`、`last_hit_tick`、`step_leg_motion[0/1
 GRF 后的蹬伸到收腿时序、单侧先接地与回位效果均待实车复核。
 
 ChassisJump_Update 生成相位、腿长及 LQR 参考。ChassisJump_LegForce
-使用原跳跃阶段的阻尼参考、积分、限幅和前馈。常态试验可在 robot_def.h
-分别开启 WHEELLEG_BALANCE_THETA_LEVEL（差模）、WHEELLEG_BALANCE_POSITION_HOLD
-（位置保持）、WHEELLEG_BALANCE_LEG_VEL_HOLD（腿速保持和阻尼）。
-跳跃差模和腿速保持属于动作控制。EP 可观测 jump_ph、jump_push_abort、
+使用原跳跃阶段的阻尼参考、积分、限幅和前馈。常态可选项为
+`WHEELLEG_BALANCE_POSITION_HOLD`（位置保持）和
+`WHEELLEG_BALANCE_LEG_VEL_HOLD`（腿速保持和阻尼），默认均关闭。
+EP 可观测 jump_ph、jump_push_abort、
 jump_shrink_airok、jump_land_touched、four_control_datas.l_Tleg/r_Tleg 和 grf_dbg.air_mask。
 
 ## SBUS 使能、旋转与纵向保护（2026-12-11）
-SWA 上挡直接零力，下挡使能；上电先见上挡。正常遥控行驶时，右杆 X 轴两端继续请求左右自旋。悬空保护与跳跃执行期间不接收旋转请求。纵向过速保护依据平移速度执行，两侧轮输出均受缩放约束。状态观测见 chassis_state.c、打滑检测见 chassis_slip.c。
+SWA 的停放和使能见上文。正常遥控行驶时，右杆 X 轴两端继续请求左右自旋。悬空保护与跳跃执行期间不接收旋转请求。纵向过速保护依据平移速度执行，两侧轮输出均受缩放约束。状态观测见 chassis_state.c、打滑检测见 chassis_slip.c。
 

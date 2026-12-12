@@ -34,6 +34,11 @@ void JointReferenceSpeed(LegFrictionPlan_s plan, float length, float thigh, floa
     speed[1] = motor_sign * (plan.theta_speed + half_beta_speed);
 }
 
+float FrictionFeedforward(float speed, float friction, float smoothing)
+{
+    return friction * tanhf(speed / smoothing);
+}
+
 float MotorTorqueWithFriction(float base, float speed, float friction, float smoothing,
                               float limit, uint8_t blocked, volatile float *base_dbg,
                               volatile float *ff_dbg)
@@ -53,7 +58,7 @@ float MotorTorqueWithFriction(float base, float speed, float friction, float smo
         return limited_base;
     }
 
-    float command = base + friction * tanhf(speed / smoothing);
+    float command = base + FrictionFeedforward(speed, friction, smoothing);
     LIMIT_MIN_MAX(command, -limit, limit);
     *ff_dbg = command - limited_base;
     return command;

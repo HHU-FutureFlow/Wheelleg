@@ -22,7 +22,7 @@
 /* ===== 轮腿遥控接入模式(编译期切换,改后需重编译) =====
  * WHEELLEG_REMOTE_NONE: 不接遥控,纯站立调试。robot_cmd 每拍发布
  *   CHASSIS_STANDING_TEST,chassis 按原始硬编码基线跑(全零目标+腿长0.25m(rec_l_rise))。
- * WHEELLEG_REMOTE_SBUS: FS-i6X + iA6B (SW3两档=行驶使能, SW2三档=腿长挡, SW0两档=收腿零力/恢复)。
+ * WHEELLEG_REMOTE_SBUS: FS-i6X + iA6B (SW3两档=行驶使能, SW2三档=腿长挡, SW0运行中上拨停放、见过上挡后下挡使能)。
  * WHEELLEG_REMOTE_DBUS: DT7 (左开关下=遥控, 右开关下=急停),解析走DBUS分支。
  * WHEELLEG_REMOTE_VT02: 仅 USART1 接收图传或串口桥的 0x0304 键鼠帧。 */
 #define WHEELLEG_REMOTE_NONE 0
@@ -38,7 +38,7 @@
 #define WHEELLEG_DEBUG_MODE 0
 #endif
 
-/* 首次整合用现有底盘做基线构建，跳跃和三组常态试验分别在编译时开启。
+/* 首次整合用现有底盘做基线构建，跳跃和两组常态试验分别在编译时开启。
  * 【2026-12-09】默认改回 0，与同事版 Wheelleg-main 对齐：跳跃模块会让
  * ChassisJump_Update 常驻并改写 feedback.wheel_theta_scale / hip_pitch_scale，
  * 排除它对本轮平衡/起立调试的干扰。做跳跃时再单独置 1。 */
@@ -237,7 +237,7 @@ typedef struct
     //  ...
     uint32_t step_window_request; /* SBUS SW1 有效上→下时递增，底盘消费一次 */
     uint8_t jump_command;        /* chassis_jump_cmd_e，SBUS 跳跃按住、松杆或取消 */
-    uint8_t park_command;        /* chassis_park_cmd_e，SBUS SW0 停放及其掉线锁存 */
+    uint8_t park_command;        /* chassis_park_cmd_e，SWA 可控停放请求及 SBUS 掉线锁存 */
     int8_t spin_command;         /* 小陀螺: 0=关, +1=左转陀螺, -1=右转陀螺(右杆水平推满两端触发) */
     uint8_t rc_forward;           /* chassis_rc_forward_e，纵向摇杆过低通前的状态 */
 

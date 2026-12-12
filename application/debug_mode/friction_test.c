@@ -1,4 +1,7 @@
 #include "friction_test.h"
+#include "controller.h"
+#include "general_def.h"
+#include "chassis_friction.h" // CHASSIS_TICK_S
 
 #include <math.h>
 #include "FreeRTOS.h"
@@ -6,7 +9,6 @@
 #include "power_control.h"
 #include "step_arc_demo.h"
 
-#define DEG_TO_RAD 0.01745329252f
 #define REAR_FEEDBACK_GAP_MS 20u
 /* 伴随关节使用台架位置控制。 */
 #define PEER_HOLD_KP 2.0f              /* N·m/rad */
@@ -61,7 +63,6 @@
 #define VIRTUAL_TARGET_LENGTH_M 0.30f
 #define VIRTUAL_STILL_MS 500u
 #define VIRTUAL_STILL_RANGE_RAD 0.01f
-#define VIRTUAL_FRICTION_SPEED_RAD_S 0.15f
 #define VIRTUAL_FRICTION_GAIN 1.0f /* 2026-11-22 计划速度版 25% 实车运动平顺，改为全量进行对照。 */
 #define VIRTUAL_REFERENCE_PEAK_RAD_S 0.30f
 /* 左腿在约 0.39 m 停滞时，原 Kp 与积分限幅只给出约 3.3 N·m。 */
@@ -102,15 +103,12 @@ typedef struct
     float target_rad[2];
     float reference_start_rad[2];
     float start_theta_rad;
-    float integral_nm[2];
-    float hold_bias_nm[2];
+    PIDInstance joint_pid[2];
     uint32_t rear_last_frame;
     uint32_t rear_last_tick;
 } VirtualLegControl_s;
 
 static const FrictionActuator_e front_actuator[2] = {FRICTION_LEFT_FRONT, FRICTION_RIGHT_FRONT};
-/* 2026-11-22 台架动摩擦候选，按左/右、前/后，力矩幅值由原始电机坐标下的计划速度赋予方向。 */
-static const float joint_friction_nm[2][2] = {{0.89f, 0.94f}, {1.42f, 0.70f}};
 static VirtualLegControl_s virtual_leg[2];
 static uint32_t virtual_still_tick;
 static uint32_t virtual_reference_tick;
@@ -138,8 +136,9 @@ static float start_peer_position;
 static uint32_t prep_start_tick;
 static uint32_t prep_still_since;
 static uint8_t prep_still_running;
-static float prep_integral_nm;
-static float thighs_hold_integral_nm[2];
+static PIDInstance prep_pid;
+static PIDInstance thighs_hold_pid[2];
+static PIDInstance peer_pid = {.Kp = PEER_HOLD_KP, .Kd = PEER_HOLD_KD, .MaxOut = FLT_MAX};
 static uint32_t thighs_hold_rear_frame[2], thighs_hold_rear_tick[2];
 static uint8_t prep_keep_hold;
 static uint32_t prep_peer_last_frame, prep_peer_last_tick;
@@ -423,7 +422,7 @@ static void ApplyPeerHold(DMMotorInstance *peer, const FrictionFeedback_s *sampl
 {
     /* 用原始电机方向。连续编码器以试验起点为参考，跨角度边界时没有误差跳变。 */
     const float error = start_peer_position - sample->peer_position_rad;
-    const float torque = PEER_HOLD_KP * error - PEER_HOLD_KD * sample->peer_speed_rad_s;
+    const float torque = PIDCalculateWithRate(&peer_pid, 0, error, sample->peer_speed_rad_s, 0);
     DMMotorSetRef(peer, torque);
     DMMotorEnable(peer);
     friction_dbg.peer_hold_command_nm = torque;
@@ -460,7 +459,7 @@ static FrictionRequestResult_e StartPrep(FrictionActuator_e actuator, float targ
     *sample = initial;
     prep_start_tick = tick;
     prep_still_running = 0;
-    prep_integral_nm = 0.0f;
+    PIDReset(&prep_pid);
     prep_keep_hold = keep_hold;
     prep_peer_last_frame = initial.peer_frames;
     prep_peer_last_tick = tick;
@@ -504,19 +503,24 @@ static float ThighAngleError(float alpha, float target)
     return remainderf(alpha - target, 2.0f * THIGH_HALF_TURN_RAD);
 }
 
-static float ThighTorque(FrictionActuator_e actuator, float error, float speed_rad_s, float *integral_nm)
+/* 台架在切入保持时可延续已有支撑力，反馈限幅仍交给驱动。 */
+static float ThighTorque(PIDInstance *pid, FrictionActuator_e actuator, float error,
+                         float speed_rad_s, uint8_t calf_pose)
 {
-    *integral_nm = fminf(PREP_KI_LIMIT_NM, fmaxf(-PREP_KI_LIMIT_NM,
-        *integral_nm + PREP_KI * error * 0.001f));
-    /* 左前原始正力矩减小 alpha，右前镜像相反。 */
+    pid->Kp = calf_pose ? CALF_POSE_KP : PREP_KP;
+    pid->Ki = PREP_KI;
+    pid->Kd = PREP_KD;
+    pid->dt = CHASSIS_TICK_S;
+    pid->IntegralLimit = calf_pose ? CALF_POSE_INTEGRAL_NM : PREP_KI_LIMIT_NM;
+    pid->MaxOut = FLT_MAX;
     const float sign = actuator == FRICTION_LEFT_FRONT ? 1.0f : -1.0f;
-    return sign * (PREP_KP * error + *integral_nm) - PREP_KD * speed_rad_s;
+    return sign * PIDCalculateWithRate(pid, 0, error, sign * speed_rad_s, 0);
 }
 
 static void ApplyPrepTorque(float error, float speed_rad_s)
 {
     const FrictionActuator_e actuator = friction_dbg.prep.actuator;
-    const float torque = ThighTorque(actuator, error, speed_rad_s, &prep_integral_nm);
+    const float torque = ThighTorque(&prep_pid, actuator, error, speed_rad_s, 0);
     DMMotorSetRef(motors[actuator].joint, torque);
     DMMotorEnable(motors[actuator].joint);
     if (state != FRICTION_ACTIVE)
@@ -595,7 +599,7 @@ static FrictionRequestResult_e CaptureThighsHold(const FrictionFeedback_s legs[2
     for (unsigned side = 0; side < 2; ++side)
     {
         friction_dbg.thighs_hold.target_alpha_rad[side] = friction_dbg.thigh_alpha_rad[side];
-        thighs_hold_integral_nm[side] = 0.0f;
+        PIDReset(&thighs_hold_pid[side]);
         thighs_hold_rear_frame[side] = legs[side].peer_frames;
         thighs_hold_rear_tick[side] = tick;
     }
@@ -627,23 +631,26 @@ static FrictionEnd_e UpdateThighsHold(const FrictionFeedback_s legs[2], uint32_t
     for (unsigned side = 0; side < 2; ++side)
     {
         const FrictionActuator_e actuator = front_actuator[side];
-        float torque;
-        if (calf_pose_hold)
-        {
-            /* 摆位实测在 1.2 N·m 积分上限附近仍有静差。保持时延续摆位控制和原积分。 */
-            float *integral = &thighs_hold_integral_nm[side];
-            *integral = fminf(CALF_POSE_INTEGRAL_NM, fmaxf(-CALF_POSE_INTEGRAL_NM,
-                *integral + PREP_KI * error[side] * 0.001f));
-            const float direction = side == 0 ? 1.0f : -1.0f;
-            torque = direction * (CALF_POSE_KP * error[side] + *integral) - PREP_KD * legs[side].speed_rad_s;
-        }
-        else
-            torque = ThighTorque(actuator, error[side], legs[side].speed_rad_s, &thighs_hold_integral_nm[side]);
+        const float torque = ThighTorque(&thighs_hold_pid[side], actuator, error[side],
+                                         legs[side].speed_rad_s, calf_pose_hold);
         DMMotorSetRef(motors[actuator].joint, torque);
         DMMotorEnable(motors[actuator].joint);
         friction_dbg.thighs_hold.command_nm[side] = torque;
     }
     return FRICTION_END_NONE;
+}
+
+static void InitJointControllers(VirtualLegControl_s *leg, float kp, float integral_limit)
+{
+    PID_Init_Config_s config = {
+        .Kp = kp, .Ki = PREP_KI, .Kd = PREP_KD,
+        .IntegralLimit = integral_limit, .MaxOut = FLT_MAX,
+    };
+    for (unsigned j = 0; j < 2; ++j)
+    {
+        PIDInit(&leg->joint_pid[j], &config);
+        leg->joint_pid[j].dt = CHASSIS_TICK_S;
+    }
 }
 
 static void StartVirtualReference(uint32_t tick)
@@ -683,6 +690,7 @@ static FrictionRequestResult_e StartVirtualZero(const FrictionFeedback_s legs[2]
             .start_theta_rad = friction_dbg.leg_theta_body_rad[side],
             .rear_last_frame = sample->peer_frames, .rear_last_tick = tick,
         };
+        InitJointControllers(&virtual_leg[side], PREP_KP, PREP_KI_LIMIT_NM);
     }
     friction_dbg.virtual_zero = (FrictionVirtualZeroDebug_s){.id = seen_request};
     selected = FRICTION_ACTUATOR_COUNT;
@@ -725,6 +733,7 @@ static FrictionRequestResult_e StartCalfPose(const FrictionFeedback_s legs[2], u
             .rear_last_frame = leg->peer_frames,
             .rear_last_tick = tick,
         };
+        InitJointControllers(&virtual_leg[side], CALF_POSE_KP, CALF_POSE_INTEGRAL_NM);
         calf_pose_reference[side][0] = leg->position_rad;
         calf_pose_reference[side][1] = leg->peer_position_rad;
         friction_dbg.calf_pose.target_raw_rad[side][0] = virtual_leg[side].target_rad[0];
@@ -786,15 +795,14 @@ static FrictionEnd_e VirtualLegCommand(unsigned side, const FrictionFeedback_s *
         const float reference_rad = progress == 1.0f ? leg->target_rad[joint] :
             leg->reference_start_rad[joint] + travel * progress;
         const float reference_speed = travel * progress_rate;
-        const float error = reference_rad - position[joint];
-        const float integral = leg->integral_nm[joint] + PREP_KI * error * 0.001f;
-        leg->integral_nm[joint] = fminf(PREP_KI_LIMIT_NM, fmaxf(-PREP_KI_LIMIT_NM, integral));
-        const float ff = VIRTUAL_FRICTION_GAIN * joint_friction_nm[side][joint] *
-            tanhf(reference_speed / VIRTUAL_FRICTION_SPEED_RAD_S);
+        PIDInstance *pid = &leg->joint_pid[joint];
+        pid->Kp = kp;
+        const float ff = FrictionFeedforward(reference_speed,
+            VIRTUAL_FRICTION_GAIN * JointFrictionNm(side, joint), FRICTION_TANH_W0);
         friction_dbg.virtual_zero.reference_speed_rad_s[side][joint] = reference_speed;
         friction_dbg.virtual_zero.friction_ff_nm[side][joint] = ff;
-        torque[joint] = kp * error + leg->hold_bias_nm[joint] + leg->integral_nm[joint] +
-            PREP_KD * (reference_speed - speed[joint]) + ff;
+        torque[joint] = PIDCalculateWithRate(pid, position[joint], reference_rad,
+                                              speed[joint], reference_speed) + ff;
     }
     return FRICTION_END_NONE;
 }
@@ -885,8 +893,8 @@ static void UpdateVirtualZero(const FrictionFeedback_s legs[2], uint32_t tick)
                     /* 冻结当前电机角，保留静态支撑分量，避免进入保持时撤力。 */
                     leg->target_rad[joint] = position[joint];
                     leg->reference_start_rad[joint] = position[joint];
-                    leg->hold_bias_nm[joint] = torque[side][joint] + PREP_KD * speed[joint];
-                    leg->integral_nm[joint] = 0.0f;
+                    leg->joint_pid[joint].Bias = torque[side][joint] + PREP_KD * speed[joint];
+                    PIDSetIntegral(&leg->joint_pid[joint], 0);
                     friction_dbg.virtual_zero.held_position_rad[side][joint] = position[joint];
                 }
                 friction_dbg.virtual_zero.reached_theta_rad[side] = friction_dbg.leg_theta_body_rad[side];
@@ -940,15 +948,15 @@ static void UpdateCalfPose(const FrictionFeedback_s legs[2], uint32_t tick)
             const float delta = leg->target_rad[joint] - calf_pose_reference[side][joint];
             const float step = fminf(reference_step, fmaxf(-reference_step, delta));
             calf_pose_reference[side][joint] += step;
-            const float error = calf_pose_reference[side][joint] - position[joint];
-            leg->integral_nm[joint] = fminf(CALF_POSE_INTEGRAL_NM, fmaxf(-CALF_POSE_INTEGRAL_NM,
-                leg->integral_nm[joint] + PREP_KI * error * dt_s));
+            PIDInstance *pid = &leg->joint_pid[joint];
+            pid->dt = dt_s;
             reference_complete = reference_complete && fabsf(delta) <= reference_step;
 
             const float ff = joint == 0 && friction_dbg.calf_pose.use_feedforward &&
                 dt_s > 0.0f && fabsf(step) >= CALF_POSE_FF_SPEED_RAD_S * dt_s ?
-                copysignf(joint_friction_nm[side][0], step) : 0.0f;
-            const float torque = CALF_POSE_KP * error + leg->integral_nm[joint] - PREP_KD * speed[joint] + ff;
+                copysignf(JointFrictionNm(side, 0), step) : 0.0f;
+            const float torque = PIDCalculateWithRate(pid, position[joint],
+                calf_pose_reference[side][joint], speed[joint], 0) + ff;
             DMMotorInstance *motor = motors[front_actuator[side] + joint].joint;
             DMMotorSetRef(motor, torque);
             DMMotorEnable(motor);
@@ -983,8 +991,8 @@ static void UpdateCalfPose(const FrictionFeedback_s legs[2], uint32_t tick)
         friction_dbg.thighs_hold.target_alpha_rad[side] = friction_dbg.thigh_alpha_rad[side];
         friction_dbg.thighs_hold.command_nm[side] = friction_dbg.virtual_zero.command_nm[side][0];
         const float effort = friction_dbg.thighs_hold.command_nm[side] + PREP_KD * legs[side].speed_rad_s;
-        thighs_hold_integral_nm[side] = fminf(CALF_POSE_INTEGRAL_NM,
-            fmaxf(-CALF_POSE_INTEGRAL_NM, -sign * effort));
+        thighs_hold_pid[side].IntegralLimit = CALF_POSE_INTEGRAL_NM;
+        PIDSetIntegral(&thighs_hold_pid[side], -sign * effort);
         thighs_hold_rear_frame[side] = legs[side].peer_frames;
         thighs_hold_rear_tick[side] = tick;
         friction_dbg.virtual_zero.command_nm[side][0] = 0.0f;
@@ -1290,7 +1298,7 @@ void FrictionTestInit(const ChassisActuators_s *registered)
         .joint = registered->l_behind_8009_motor, .peer = registered->l_front_8009_motor,
     };
     motors[FRICTION_LEFT_WHEEL] = (FrictionMotor_s){
-        .wheel = registered->l_wheel_motor, .wheel_rad_per_deg = DEG_TO_RAD / L_REDUCTION_RATIO,
+        .wheel = registered->l_wheel_motor, .wheel_rad_per_deg = DEGREE_2_RAD / L_REDUCTION_RATIO,
         .wheel_sign = l_wheel_direction,
     };
     motors[FRICTION_RIGHT_FRONT] = (FrictionMotor_s){
@@ -1300,7 +1308,7 @@ void FrictionTestInit(const ChassisActuators_s *registered)
         .joint = registered->r_behind_8009_motor, .peer = registered->r_front_8009_motor,
     };
     motors[FRICTION_RIGHT_WHEEL] = (FrictionMotor_s){
-        .wheel = registered->r_wheel_motor, .wheel_rad_per_deg = DEG_TO_RAD / R_REDUCTION_RATIO,
+        .wheel = registered->r_wheel_motor, .wheel_rad_per_deg = DEGREE_2_RAD / R_REDUCTION_RATIO,
         .wheel_sign = 1.0f,
     };
 
@@ -1328,8 +1336,9 @@ static void ObserveLegAngles(const FrictionFeedback_s legs[2])
                                -left.speed_rad_s, -left.peer_speed_rad_s, &l_leg);
         friction_dbg.thigh_alpha_rad[0] = l_leg.l_alpha;
         friction_dbg.leg_beta_rad[0] = l_leg.l_beta;
-        const float theta = l_leg_theta_calculate(&l_leg, 0, 1);
-        const float length = l_leg_theta_calculate(&l_leg, 1, 0);
+        const LegPose pose = LLegPose(&l_leg);
+        const float theta = pose.theta;
+        const float length = pose.length;
         if (isfinite(theta) && isfinite(length))
         {
             friction_dbg.leg_theta_body_rad[0] = theta;
@@ -1343,8 +1352,9 @@ static void ObserveLegAngles(const FrictionFeedback_s legs[2])
                                right.speed_rad_s, right.peer_speed_rad_s, &r_leg);
         friction_dbg.thigh_alpha_rad[1] = r_leg.r_alpha;
         friction_dbg.leg_beta_rad[1] = r_leg.r_beta;
-        const float theta = r_leg_theta_calculate(&r_leg, 0, 1);
-        const float length = r_leg_theta_calculate(&r_leg, 1, 0);
+        const LegPose pose = RLegPose(&r_leg);
+        const float theta = pose.theta;
+        const float length = pose.length;
         if (isfinite(theta) && isfinite(length))
         {
             friction_dbg.leg_theta_body_rad[1] = theta;

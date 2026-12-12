@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "dji_motor.h"
 #include "general_def.h"
 #include "bsp_dwt.h"
@@ -159,42 +160,39 @@ static void DJIMotorLostCallback(void *motor_ptr)
     LOGWARNING("[dji_motor] Motor lost, can bus [%d] , id [%d]", can_bus, motor->motor_can_instance->tx_id);
 }
 
+void DJIMotorRegisterFeedback(DJIMotorInstance *instance, CAN_Init_Config_s *can)
+{
+    // 先准备离线监测，避免 CAN 注册后首帧在 daemon 就绪前调用解码。
+    Daemon_Init_Config_s daemon_config = {
+        .callback = DJIMotorLostCallback,
+        .owner_id = instance,
+        .reload_count = 2,
+    };
+    instance->daemon = DaemonRegister(&daemon_config);
+    can->can_module_callback = DecodeDJIMotor;
+    can->id = instance;
+    instance->motor_can_instance = CANRegister(can);
+    if (!instance->motor_can_instance) Error_Handler();
+}
+
 // 电机初始化,返回一个电机实例
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
 {
-    DJIMotorInstance *instance = (DJIMotorInstance *)malloc(sizeof(DJIMotorInstance));
-    memset(instance, 0, sizeof(DJIMotorInstance));
+    DJIMotorInstance *instance = calloc(1, sizeof *instance);
+    if (!instance) Error_Handler();
 
     // motor basic setting 电机基本设置
     instance->motor_type = config->motor_type;                         // 6020 or 2006 or 3508
     instance->motor_settings = config->controller_setting_init_config; // 正反转,闭环类型等
 
     // motor controller init 电机控制器初始化
-    PIDInit(&instance->motor_controller.current_PID, &config->controller_param_init_config.current_PID);
-    PIDInit(&instance->motor_controller.speed_PID, &config->controller_param_init_config.speed_PID);
-    PIDInit(&instance->motor_controller.angle_PID, &config->controller_param_init_config.angle_PID);
-    instance->motor_controller.other_angle_feedback_ptr = config->controller_param_init_config.other_angle_feedback_ptr;
-    instance->motor_controller.other_speed_feedback_ptr = config->controller_param_init_config.other_speed_feedback_ptr;
-    instance->motor_controller.current_feedforward_ptr = config->controller_param_init_config.current_feedforward_ptr;
-    instance->motor_controller.speed_feedforward_ptr = config->controller_param_init_config.speed_feedforward_ptr;
+    MotorControllerInit(&instance->motor_controller, &config->controller_param_init_config);
     // 后续增加电机前馈控制器(速度和电流)
 
     // 电机分组,因为至多4个电机可以共用一帧CAN控制报文
     MotorSenderGrouping(instance, &config->can_init_config);
 
-    // 注册电机到CAN总线
-    config->can_init_config.can_module_callback = DecodeDJIMotor; // set callback
-    config->can_init_config.id = instance;                        // set id,eq to address(it is identity)
-    instance->motor_can_instance = CANRegister(&config->can_init_config);
-
-    // 注册守护线程
-    Daemon_Init_Config_s daemon_config = {
-        .callback = DJIMotorLostCallback,
-        .owner_id = instance,
-        .reload_count = 2, // 20ms未收到数据则丢失
-    };
-    instance->daemon = DaemonRegister(&daemon_config);
-
+    DJIMotorRegisterFeedback(instance, &config->can_init_config);
     DJIMotorEnable(instance);
     dji_motor_instance[idx++] = instance;
     return instance;

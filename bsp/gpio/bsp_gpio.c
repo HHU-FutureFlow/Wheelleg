@@ -29,8 +29,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 
 GPIOInstance *GPIORegister(GPIO_Init_Config_s *GPIO_config)
 {
-    GPIOInstance *ins = (GPIOInstance *)malloc(sizeof(GPIOInstance));
-    memset(ins, 0, sizeof(GPIOInstance));
+    GPIOInstance *ins = calloc(1, sizeof *ins);
+    if (!ins) Error_Handler();
 
     ins->GPIOx = GPIO_config->GPIOx;
     ins->GPIO_Pin = GPIO_config->GPIO_Pin;

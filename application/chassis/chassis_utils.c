@@ -1,4 +1,5 @@
 #include "chassis_utils.h"
+#include "user_lib.h"
 #include <math.h>
 
 /* ===== 对外接口 ===== */
@@ -23,7 +24,7 @@ float LegVelEst(float L, LegVelState_s *st, uint8_t hold_between_samples)
         /* 跳跃的阻尼与 5 ms 保持配套，正常路径按开关选择估计方式。 */
         st->raw = 0.0f;
     }
-    st->filt += LEG_VEL_LPF * (st->raw - st->filt);
+    st->filt = LowPassStep(st->filt, st->raw, LEG_VEL_LPF);
     return st->filt;
 }
 

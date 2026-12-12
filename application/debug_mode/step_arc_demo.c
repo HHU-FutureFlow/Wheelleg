@@ -1,4 +1,5 @@
 #include "step_arc_demo.h"
+#include "controller.h"
 
 #include <math.h>
 #include "chassis.h"
@@ -22,8 +23,11 @@ static float StepArcDemoLegForce(unsigned side, float length, LegFrictionPlan_s 
     const float limit = fabsf(error) > rec_push_band ? rec_push_max : LEG_PID_OUT_MAX;
     const float speed = LegVelEst(length, &leg_speed[side], 0);
     const float speed_ref = plan.length_step / CHASSIS_TICK_S;
-    const float effort = leg_kp_pos * error + leg_kv_vel * (speed_ref - speed);
-    return fminf(limit, fmaxf(-limit, effort));
+    static PIDInstance leg[2];
+    leg[side].Kp = leg_kp_pos;
+    leg[side].Kd = leg_kv_vel;
+    leg[side].MaxOut = limit;
+    return PIDCalculateWithRate(&leg[side], length, step_leg_motion[side].length_target, speed, speed_ref);
 }
 
 void StepArcDemo_Reset(void)
@@ -82,11 +86,10 @@ StepArcDemoResult_e StepArcDemo_Update(const float length[2], const float theta[
         {
             if (!isfinite(base[side][joint]) || !isfinite(speed[side][joint]))
                 return STEP_ARC_DEMO_INVALID;
-            const unsigned friction_index = (1u - side) * 2u + joint;
             float base_dbg, ff_dbg;
             step_arc_demo_dbg.command_nm[side][joint] =
                 MotorTorqueWithFriction(base[side][joint], speed[side][joint],
-                                        joint_friction_nm[friction_index], FRICTION_TANH_W0,
+                                        JointFrictionNm(side, joint), FRICTION_TANH_W0,
                                         DM_T_MAX, 0, &base_dbg, &ff_dbg);
             step_arc_demo_dbg.reference_speed_rad_s[side][joint] = speed[side][joint];
         }

@@ -62,8 +62,8 @@ USARTInstance *USARTRegister(USART_Init_Config_s *init_config)
             while (1)
                 LOGERROR("[bsp_usart] USART instance already registered!");
 
-    USARTInstance *instance = (USARTInstance *)malloc(sizeof(USARTInstance));
-    memset(instance, 0, sizeof(USARTInstance));
+    USARTInstance *instance = calloc(1, sizeof *instance);
+    if (!instance) Error_Handler();
 
     instance->usart_handle = init_config->usart_handle;
     instance->recv_buff_size = init_config->recv_buff_size;

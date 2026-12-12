@@ -1,7 +1,8 @@
 #include "chassis_recovery.h"
+#include "user_lib.h"
 #include "chassis.h"         /* ten_balance_observe / ten_targets / chassis_IMU_data */
 #include "chassis_friction.h" /* LegFrictionPlan_s */
-#include "chassis_utils.h"   /* rec_wrap_pi / ChaseReferenceSpeed */
+#include "chassis_utils.h"   /* ChaseReferenceSpeed */
 #include "chassis_step_leg.h" /* STEP_LEG_READY / step_leg_motion */
 #include "grf_observer.h"    /* GRF_RestartAirDelay / GRF_ClearAirState */
 #include "robot_def.h"       /* CHASSIS_ZERO_FORCE 等模式枚举 */
@@ -355,8 +356,8 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
         || prone_rec_state == PRS_QUICK)
     {   /* 连续实测角跟踪: 差值 wrap 到 ±π 后累加, 对齐翻越 ±π 解算折返不丢圈。
          * ep 直读 cont_l/cont_r(连续角)与 cur_l/cur_r(当前目标)观察对齐进度 */
-        cont_l += rec_wrap_pi(l_theta_body - cont_l);
-        cont_r += rec_wrap_pi(r_theta_body - cont_r);
+        cont_l += WrapPi(l_theta_body - cont_l);
+        cont_r += WrapPi(r_theta_body - cont_r);
         rec6_t++;
     }
 
@@ -469,8 +470,8 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
          * 腿角/腿长分列控制: 腿长目标随体系角联动收短, 低位交给 LQR。 */
         if (!rec6_anchor)
         {
-            float dfl = fmodf(rec_theta_end - rec_wrap_pi(cur_l), 2.0f * PI);
-            float dfr = fmodf(rec_theta_end - rec_wrap_pi(cur_r), 2.0f * PI);
+            float dfl = fmodf(rec_theta_end - WrapPi(cur_l), 2.0f * PI);
+            float dfr = fmodf(rec_theta_end - WrapPi(cur_r), 2.0f * PI);
             if (dfl < 0.0f) dfl += 2.0f * PI;
             if (dfr < 0.0f) dfr += 2.0f * PI;
             if (dfl > 2.0f * PI - 0.2f) dfl = 0.0f;   /* 已在/略过终点带: 不绕整圈 */
@@ -493,8 +494,8 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
          * S3 一进来就深入下半圆的位形(趴地双腿朝后, cos 已大)目标有阶跃,
          * 用 rec_retract_rate 限斜率兜底; 限速滞后不加测量值到位门(防左髋
          * 摩擦滞后卡流程), 由出口驻留 + S4 恒 rec_l_low + S5 从实测重锚收尾。 */
-        float cosL = cosf(rec_wrap_pi(cont_l));
-        float cosR = cosf(rec_wrap_pi(cont_r));
+        float cosL = cosf(WrapPi(cont_l));
+        float cosR = cosf(WrapPi(cont_r));
         float want_l = (cosL > 0.05f) ? rec_l_low * cosf(rec_theta_end) / cosL : rec_l_rise;
         float want_r = (cosR > 0.05f) ? rec_l_low * cosf(rec_theta_end) / cosR : rec_l_rise;
         if (want_l > rec_l_rise) want_l = rec_l_rise;
@@ -551,8 +552,8 @@ uint8_t Recovery_Update(float pitch_rad, float roll_rad,
         {
             cont_l = l_theta_body; cont_r = r_theta_body;
             /* 最短符号路径(与态2/3 强制正向相反, 允许负向=顺时针) */
-            end_l = cont_l + rec_wrap_pi(rec_theta_end - rec_wrap_pi(cont_l));
-            end_r = cont_r + rec_wrap_pi(rec_theta_end - rec_wrap_pi(cont_r));
+            end_l = cont_l + WrapPi(rec_theta_end - WrapPi(cont_l));
+            end_r = cont_r + WrapPi(rec_theta_end - WrapPi(cont_r));
             cur_l = cont_l; cur_r = cont_r;
 
             rec6_anchor = 1;

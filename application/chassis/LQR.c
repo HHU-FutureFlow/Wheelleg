@@ -1,4 +1,6 @@
 #include "LQR.h"
+#include "controller.h"
+#include "user_lib.h"
 #include "grf_observer.h"
 #include "leso.h"
 #include "leso_tables.h"
@@ -131,9 +133,7 @@ static const float (*const leso_l_sets[6])[10] = {
 
 float LQR_PositionError(float error, float deadband)
 {
-    if (fabsf(error) <= deadband)
-        return 0.0f;
-    return error - copysignf(deadband, error);
+    return fabsf(error) <= deadband ? 0.0f : error - copysignf(deadband, error);
 }
 
 void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *balance_targets,
@@ -202,10 +202,13 @@ void LQR_calc(const ten_balance_observation *observe, const ten_balance_target *
                     theta -= (i == 2) ? step_targets->l_theta_target : step_targets->r_theta_target;
                     dtheta -= (i == 2) ? step_targets->l_dtheta_target : step_targets->r_dtheta_target;
                 }
-                theta -= 2.0f * PI * roundf(theta / (2.0f * PI));
-                u[i] = air_kp_theta * theta + air_kd_theta * dtheta;
-                const float tp_max = air_tp_max;
-                LIMIT_MIN_MAX(u[i], -tp_max, tp_max);
+                /* 此处沿用 LQR 的实测减目标，最终输出统一取负。 */
+                static PIDInstance air_pid[2];
+                PIDInstance *pid = &air_pid[i - 2];
+                pid->Kp = air_kp_theta;
+                pid->Kd = air_kd_theta;
+                pid->MaxOut = air_tp_max;
+                u[i] = PIDCalculateWithRate(pid, 0, WrapPi(theta), 0, dtheta);
             }
             continue; /* 空侧 Tw 保持零，Tp 走悬空增益行 */
         }

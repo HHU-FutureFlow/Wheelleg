@@ -3,6 +3,13 @@
 #pragma once
 
 #include <stdint.h>
+typedef struct
+{
+    float length;     /* 髋到轮心，m */
+    float theta;      /* 机体系相对竖直向下，rad */
+} LegPose;
+
+LegPose LegForwardKinematics(float alpha, float beta, float thigh, float shin);
 
 
 
@@ -114,6 +121,11 @@ typedef struct {
 
 
 
+static inline LegPose RLegPose(const r_leg_Resolve *leg)
+{
+    return LegForwardKinematics(leg->r_alpha, leg->r_beta, R_LEG_A, R_LEG_B);
+}
+
 float r_leg_theta_calculate(r_leg_Resolve *r_leg,int r_L,int r_theta);
 void BalanceObserve(ten_balance_observation *ten_observe);
 /* 零力/停放冻结：chassis.c 在零力早退前置 1，使 ten_observe->s/ds 保持原值。 */
@@ -160,6 +172,11 @@ typedef struct {
 
 
 
+
+static inline LegPose LLegPose(const l_leg_Resolve *leg)
+{
+    return LegForwardKinematics(leg->l_alpha, leg->l_beta, L_LEG_A, L_LEG_B);
+}
 
 float l_leg_theta_calculate(l_leg_Resolve *l_leg,int l_L,int l_theta);
 

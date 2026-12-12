@@ -10,6 +10,7 @@
  */
 #include "controller.h"
 #include "memory.h"
+#include <stddef.h>
 
 /* ----------------------------下面是pid优化环节的实现---------------------------- */
 
@@ -38,7 +39,7 @@ static void f_Changing_Integration_Rate(PIDInstance *pid)
 
 static void f_Integral_Limit(PIDInstance *pid)
 {
-    static float temp_Output, temp_Iout;
+    float temp_Output, temp_Iout;
     temp_Iout = pid->Iout + pid->ITerm;
     temp_Output = pid->Pout + pid->Iout + pid->Dout;
     if (abs(temp_Output) > pid->MaxOut)
@@ -128,43 +129,56 @@ static void f_PID_ErrorHandle(PIDInstance *pid)
  */
 void PIDInit(PIDInstance *pid, PID_Init_Config_s *config)
 {
-    // config的数据和pid的部分数据是连续且相同的的,所以可以直接用memcpy
-    // @todo: 不建议这样做,可扩展性差,不知道的开发者可能会误以为pid和config是同一个结构体
-    // 后续修改为逐个赋值
-    memset(pid, 0, sizeof(PIDInstance));
-    // utilize the quality of struct that its memeory is continuous
-    memcpy(pid, config, sizeof(PID_Init_Config_s));
-    // set rest of memory to 0
+    *pid = (PIDInstance){
+        .Kp = config->Kp, .Ki = config->Ki, .Kd = config->Kd,
+        .MaxOut = config->MaxOut, .DeadBand = config->DeadBand,
+        .Improve = config->Improve, .IntegralLimit = config->IntegralLimit,
+        .CoefA = config->CoefA, .CoefB = config->CoefB,
+        .Output_LPF_RC = config->Output_LPF_RC,
+        .Derivative_LPF_RC = config->Derivative_LPF_RC,
+    };
     DWT_GetDeltaT(&pid->DWT_CNT);
 }
 
-/**
- * @brief          PID计算
- * @param[in]      PID结构体
- * @param[in]      测量值
- * @param[in]      期望值
- * @retval         返回空
- */
-float PIDCalculate(PIDInstance *pid, float measure, float ref)
+void PIDReset(PIDInstance *pid)
+{
+    float dt = pid->dt;
+    memset((unsigned char *)pid + offsetof(PIDInstance, Measure), 0,
+           sizeof *pid - offsetof(PIDInstance, Measure));
+    pid->dt = dt;
+    DWT_GetDeltaT(&pid->DWT_CNT);
+}
+
+void PIDSetIntegral(PIDInstance *pid, float value)
+{
+    float limit = pid->IntegralLimit;
+    pid->Iout = limit > 0.0f ? fminf(limit, fmaxf(-limit, value)) : value;
+    pid->ITerm = pid->Last_ITerm = 0.0f;
+}
+
+static float PIDStep(PIDInstance *pid, float measure, float ref, uint8_t external_rate, float rate_error)
 {
     // 堵转检测
     if (pid->Improve & PID_ErrorHandle)
         f_PID_ErrorHandle(pid);
 
-    pid->dt = DWT_GetDeltaT(&pid->DWT_CNT); // 获取两次pid计算的时间间隔,用于积分和微分
+    if (!external_rate) pid->dt = DWT_GetDeltaT(&pid->DWT_CNT);
 
     // 保存上次的测量值和误差,计算当前error
     pid->Measure = measure;
     pid->Ref = ref;
     pid->Err = pid->Ref - pid->Measure;
 
-    // 如果在死区外,则计算PID
-    if (abs(pid->Err) > pid->DeadBand)
+    // 外部速度自带阻尼，进入位置死区时仍计算 D 项。
+    if (external_rate || abs(pid->Err) > pid->DeadBand)
     {
         // 基本的pid计算,使用位置式
+        if (external_rate && pid->DeadBand > 0 && fabsf(pid->Err) <= pid->DeadBand)
+            pid->Err = 0.0f;
         pid->Pout = pid->Kp * pid->Err;
         pid->ITerm = pid->Ki * pid->Err * pid->dt;
-        pid->Dout = pid->Kd * (pid->Err - pid->Last_Err) / pid->dt;
+        pid->Dout = external_rate ? pid->Kd * rate_error :
+                    pid->Kd * (pid->Err - pid->Last_Err) / pid->dt;
 
         // 梯形积分
         if (pid->Improve & PID_Trapezoid_Intergral)
@@ -173,26 +187,35 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
         if (pid->Improve & PID_ChangingIntegrationRate)
             f_Changing_Integration_Rate(pid);
         // 微分先行
-        if (pid->Improve & PID_Derivative_On_Measurement)
+        if (!external_rate && (pid->Improve & PID_Derivative_On_Measurement))
             f_Derivative_On_Measurement(pid);
         // 微分滤波器
-        if (pid->Improve & PID_DerivativeFilter)
+        if ((pid->Improve & PID_DerivativeFilter) && (!external_rate || pid->dt > 0.0f))
             f_Derivative_Filter(pid);
-        // 积分限幅
-        if (pid->Improve & PID_Integral_Limit)
-            f_Integral_Limit(pid);
-
-        pid->Iout += pid->ITerm;                         // 累加积分
-        pid->Output = pid->Pout + pid->Iout + pid->Dout; // 计算输出
+        if (pid->IntegralFrozen)
+            pid->ITerm = 0.0f;
+        else if (external_rate && pid->IntegralLimit > 0.0f)
+        {
+            // 跳跃与台架原先独立限制积分，输出限幅在合成后执行。
+            float next = pid->Iout + pid->ITerm;
+            pid->Iout = fminf(pid->IntegralLimit, fmaxf(-pid->IntegralLimit, next));
+        }
+        else
+        {
+            if (pid->Improve & PID_Integral_Limit)
+                f_Integral_Limit(pid);
+            pid->Iout += pid->ITerm;
+        }
+        pid->Output = pid->Pout + pid->Bias + pid->Iout + pid->Dout;
 
         // 输出滤波
-        if (pid->Improve & PID_OutputFilter)
+        if ((pid->Improve & PID_OutputFilter) && (!external_rate || pid->dt > 0.0f))
             f_Output_Filter(pid);
 
         // 输出限幅
         f_Output_Limit(pid);
     }
-    else // 进入死区, 则清空积分和输出
+    else // 死区内不累加，保留既有 Iout，当前输出清零
     {
         pid->Output = 0;
         pid->ITerm = 0;
@@ -206,4 +229,14 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
     pid->Last_ITerm = pid->ITerm;
 
     return pid->Output;
+}
+float PIDCalculate(PIDInstance *pid, float measure, float ref)
+{
+    return PIDStep(pid, measure, ref, 0, 0.0f);
+}
+
+float PIDCalculateWithRate(PIDInstance *pid, float measure, float ref,
+                           float measure_rate, float ref_rate)
+{
+    return PIDStep(pid, measure, ref, 1, ref_rate - measure_rate);
 }

@@ -6,7 +6,8 @@ static TFMiniInstance *tfmini;
 
 TFMiniInstance *TFMiniRegister(I2C_HandleTypeDef *hi2c)
 {
-	tfmini = (TFMiniInstance *)malloc(sizeof(TFMiniInstance));
+	tfmini = calloc(1, sizeof *tfmini);
+	if (!tfmini) Error_Handler();
 	IIC_Init_Config_s conf = {
 		.handle = hi2c,
 		.dev_address = 0x10,

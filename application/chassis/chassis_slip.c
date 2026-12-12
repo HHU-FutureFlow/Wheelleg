@@ -1,4 +1,5 @@
 #include "chassis_slip.h"
+#include "user_lib.h"
 #include <math.h>
 
 /* ===== 轮地打滑检测实现（2026-11-24）=====
@@ -83,8 +84,8 @@ void Slip_Update(float wheel_vel_l, float wheel_vel_r,
     }
 
     /* ② 轮缘速度低通: 压编码器量化噪声, 否则差分后噪声被放大 */
-    v_l_f += slip_vel_lpf * (v_l - v_l_f);
-    v_r_f += slip_vel_lpf * (v_r - v_r_f);
+    v_l_f = LowPassStep(v_l_f, v_l, slip_vel_lpf);
+    v_r_f = LowPassStep(v_r_f, v_r, slip_vel_lpf);
 
     /* ---------- ③ 转向一致性残差（主判据） ---------- */
     /* 轮子说"车在这样转", IMU 说"实际这样转", 差就是打滑证据 */
@@ -100,11 +101,11 @@ void Slip_Update(float wheel_vel_l, float wheel_vel_r,
     v_l_prev = v_l_f;
     v_r_prev = v_r_f;
 
-    a_l_f += slip_acc_lpf * (a_l_raw - a_l_f);
-    a_r_f += slip_acc_lpf * (a_r_raw - a_r_f);
+    a_l_f = LowPassStep(a_l_f, a_l_raw, slip_acc_lpf);
+    a_r_f = LowPassStep(a_r_f, a_r_raw, slip_acc_lpf);
 
     float e_a_raw = fmaxf(fabsf(a_l_f - accel_x), fabsf(a_r_f - accel_x));
-    e_a_f += slip_acc_lpf * (e_a_raw - e_a_f);
+    e_a_f = LowPassStep(e_a_f, e_a_raw, slip_acc_lpf);
 
     /* ---------- ⑤ 进入判定 ---------- */
     /* 主判据超阈值 → 直接计数;

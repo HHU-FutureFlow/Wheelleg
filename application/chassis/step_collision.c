@@ -1,4 +1,5 @@
 #include "step_collision.h"
+#include "user_lib.h"
 #include "general_def.h"
 #include <math.h>
 #include <string.h>
@@ -20,14 +21,6 @@ typedef struct
 
 static StepCollisionSide_s sides[2];
 volatile StepCollisionDbg_s step_collision_dbg;
-
-/* 和 GRF 一样检查 binary32 指数位，避免 -Ofast 消去 isfinite。 */
-static uint8_t finite_feedback(float value)
-{
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    return (bits & 0x7f800000u) != 0x7f800000u;
-}
 
 static void reset_side(uint8_t side)
 {
@@ -73,8 +66,8 @@ void StepCollision_Update(uint8_t enabled, uint8_t forward_drive,
         StepCollisionSide_s *side = &sides[i];
         const StepCollisionSample_s now = sample[i];
 
-        if ((air_mask & bit) || !finite_feedback(now.wheel_speed) ||
-            !finite_feedback(now.theta))
+        if ((air_mask & bit) || !FloatIsFinite(now.wheel_speed) ||
+            !FloatIsFinite(now.theta))
         {
             reset_side(i);
             continue;
@@ -95,7 +88,7 @@ void StepCollision_Update(uint8_t enabled, uint8_t forward_drive,
         const float speed_drop = fabsf(before.wheel_speed) -
                                  fabsf(now.wheel_speed);
         float rearward = before.theta - now.theta;
-        rearward -= 2.0f * PI * roundf(rearward / (2.0f * PI));
+        rearward = WrapPi(rearward);
 
         step_collision_dbg.speed_drop[i] = speed_drop;
         step_collision_dbg.rearward_angle[i] = rearward;

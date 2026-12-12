@@ -1,16 +1,34 @@
 #include "balance.h"
+#include "user_lib.h"
 #include "chassis.h"
 #include "chassis_slip.h"
 #include "chassis_state.h"
 #include "math.h"
 
+/* 对称五连杆正解。两侧先各自完成编码器方向及零位标定，再共用几何计算。
+ * 保留原解的支路和中间量精度，一次求出腿长与摆角。 */
+LegPose LegForwardKinematics(float alpha, float beta, float thigh, float shin)
+{
+    float cx = -thigh * sin(-alpha);
+    float cz = -thigh * cos(-alpha);
+    float bx =  thigh * sin(beta + alpha);
+    float bz = -thigh * cos(beta + alpha);
+    float mid_x = (bx + cx) / 2;
+    float mid_z = (bz + cz) / 2;
+    float span = sqrt(pow(bx - cx, 2) + pow(bz - cz, 2));
+    if (span == 0.0f) return (LegPose){NAN, NAN};
+    float height = sqrt(pow(shin, 2) - pow(span / 2, 2));
+    float ratio = height / span;
+    float dx = -ratio * (cz - bz);
+    float dz = ratio * (cx - bx);
+    float x = dx + mid_x;
+    float z = dz + mid_z;
+    return (LegPose){.length = sqrt(pow(x, 2) + pow(z, 2)), .theta = atan2(x, -z)};
+}
+
 /* 把角度归一化到 [lo, lo+2π)。
  * 电机读数可能和标定时差整圈（上电落在不同圈 / 越过 ±12.5），α 只进 sin/cos 不怕，
  * 但 β 会进 VMC 的 sin(β/2)，差 2π 就变号，所以必须归一化。 */
-static float wrap_angle(float a, float lo)
-{
-    return a - 2.0f * PI * floorf((a - lo) / (2.0f * PI));
-}
 /* β 的物理范围：两根大腿夹角，0(并拢) ~ π(拉直)，窗口取 [-π/2, 3π/2) 两边各留 90° 余量 */
 #define BETA_WRAP_LO (-0.5f * PI)
 #define BETA_MIN_EXTENSION 1.0e-3f
@@ -18,7 +36,7 @@ static float wrap_angle(float a, float lo)
 #define LEG_LENGTH_MAX_OBSERVE 0.455f
 
 /* 【打滑冻结 s/ds 的锚点, 2026-11-25】
- * s_anchor  : 打滑期间保持的 s 值(进入时锁存)
+ * s_anchor  : 打滑退出时的冻结 s 值
  * raw_anchor: 锁存时刻的轮缘累计里程
  * prev      : 上一拍 slip 状态, 用于识别进入/退出沿 */
 static uint8_t slip_obs_prev;
@@ -54,8 +72,8 @@ void  r_Alpha_beta_calculate(float r_motor_big_leg,float r_motor_small_leg,float
      * α 零点 0.61246 → 0.6563325，β 偏置 1.60487 → 1.5423093。 */
     r_leg->r_alpha = r_motor_big_leg - 0.6563325f;
     r_leg->r_beta = -(r_motor_big_leg - r_motor_small_leg) + 1.5423093f;
-    r_leg->r_alpha = wrap_angle(r_leg->r_alpha, -PI);
-    r_leg->r_beta  = protect_full_extension(wrap_angle(r_leg->r_beta, BETA_WRAP_LO));
+    r_leg->r_alpha = WrapAngleFrom(r_leg->r_alpha, -PI);
+    r_leg->r_beta  = protect_full_extension(WrapAngleFrom(r_leg->r_beta, BETA_WRAP_LO));
     r_leg->r_dalpha = r_motor_big_speed;
     r_leg->r_dbeta =r_motor_big_speed - r_motor_small_speed;
 
@@ -63,34 +81,10 @@ void  r_Alpha_beta_calculate(float r_motor_big_leg,float r_motor_small_leg,float
 
 float r_leg_theta_calculate(r_leg_Resolve *r_leg,int r_L,int r_theta)
 {
-    r_Point2D r_c,r_b,r_p,r_d,r_pd,r_bc;
-    r_c.r_x=-R_LEG_A*sin(-r_leg->r_alpha);
-    r_c.r_z=-R_LEG_A*cos(-r_leg->r_alpha);
-    r_b.r_x= R_LEG_A*sin(r_leg->r_beta+r_leg->r_alpha);
-    r_b.r_z=-R_LEG_A*cos(r_leg->r_beta+r_leg->r_alpha);
-    r_bc.r_x = r_c.r_x-r_b.r_x;
-    r_bc.r_z = r_c.r_z-r_b.r_z;
-    r_p.r_x=(r_b.r_x+r_c.r_x)/2;
-    r_p.r_z=(r_b.r_z+r_c.r_z)/2;
-    float r_BC = sqrt(pow(r_b.r_x - r_c.r_x, 2) + pow(r_b.r_z - r_c.r_z, 2));
-    float r_PD = sqrt(pow(R_LEG_B, 2) - pow((r_BC/2), 2));
-    float r_k = r_PD/r_BC;
-    r_pd.r_x = -r_k * r_bc.r_z ;
-    r_pd.r_z = r_k * r_bc.r_x;
-    r_d.r_x=r_pd.r_x+r_p.r_x;
-    r_d.r_z=r_pd.r_z+r_p.r_z;//�ֶ�
-    float r_l =  sqrt(pow(r_d.r_x, 2) + pow(r_d.r_z, 2));//�ȳ�
-    float  r_Theta = atan2(r_d.r_x,-r_d.r_z);//�ڽ�
-
-    if((r_L==1)  &&  (r_theta==0))
-    {
-        return r_l;
-    }
-    else if((r_L==0) && (r_theta==1))
-    {
-       return r_Theta;
-    }
-
+    const LegPose pose = RLegPose(r_leg);
+    if (r_L == 1 && r_theta == 0) return pose.length;
+    if (r_L == 0 && r_theta == 1) return pose.theta;
+    return NAN;
 }
 
 float r_leg_theta_rate_calculate(r_leg_Resolve *r_leg)
@@ -121,16 +115,8 @@ void BalanceObserve(ten_balance_observation *ten_observe)
     {
         const float raw_s  = (r_wheel.r_x + l_wheel.l_x) / 2.0f;
         const float raw_ds = (r_wheel.r_dx + l_wheel.l_dx) / 2.0f;
-        if (slip_dbg.slip)
-        {
-            if (!slip_obs_prev)   /* 进入沿: 锁存冻结起点 */
-            {
-                slip_obs_s_anchor   = ten_observe->s;
-                slip_obs_raw_anchor = raw_s;
-            }
-            /* 打滑期间 s/ds 保持不更新 */
-        }
-        else
+        /* 打滑时保持上一拍，退出沿才需要锁存续接基准。 */
+        if (!slip_dbg.slip)
         {
             if (slip_obs_prev)    /* 退出沿: 以冻结值为新起点续接 */
             {
@@ -159,21 +145,23 @@ void BalanceObserve(ten_balance_observation *ten_observe)
         slip_obs_prev = slip_dbg.slip;
     }
 
-    ten_observe->yaw = chassis_IMU_data->Yaw* 0.01745329252f;//正负须规定
+    ten_observe->yaw = chassis_IMU_data->Yaw* DEGREE_2_RAD;//正负须规定
     ten_observe->dyaw =chassis_IMU_data->Gyro[2];
     
-    ten_observe->phi = -chassis_IMU_data->Pitch* 0.01745329252f;
+    ten_observe->phi = -chassis_IMU_data->Pitch* DEGREE_2_RAD;
     ten_observe->dphi =-chassis_IMU_data->Gyro[0];
 
-    ten_observe->l_theta =l_leg_theta_calculate(&l_leg, 0, 1)-chassis_IMU_data->Pitch* 0.01745329252f;
+    const LegPose l_pose = LLegPose(&l_leg);
+    ten_observe->l_theta = l_pose.theta - chassis_IMU_data->Pitch * DEGREE_2_RAD;
     ten_observe->l_dtheta =l_leg_theta_rate_calculate(&l_leg)-chassis_IMU_data->Gyro[0];
 
-    ten_observe->r_theta =r_leg_theta_calculate(&r_leg, 0, 1)-chassis_IMU_data->Pitch* 0.01745329252f;
+    const LegPose r_pose = RLegPose(&r_leg);
+    ten_observe->r_theta = r_pose.theta - chassis_IMU_data->Pitch * DEGREE_2_RAD;
     ten_observe->r_dtheta =r_leg_theta_rate_calculate(&r_leg)-chassis_IMU_data->Gyro[0];
 
 
-    ten_observe->l_leg_length = l_leg_theta_calculate(&l_leg, 1, 0);
-    ten_observe->r_leg_length = r_leg_theta_calculate(&r_leg, 1, 0);
+    ten_observe->l_leg_length = l_pose.length;
+    ten_observe->r_leg_length = r_pose.length;
     /* 只给满伸边界留余量，短腿观测仍用于折叠起立和登阶就绪判定。 */
     if (ten_observe->l_leg_length > LEG_LENGTH_MAX_OBSERVE)
         ten_observe->l_leg_length = LEG_LENGTH_MAX_OBSERVE;
@@ -200,7 +188,7 @@ void BalanceObserve(ten_balance_observation *ten_observe)
          * 旧版由 grf_observer 的 −sin(p)·ax 单项反推轴归属属误读: 那是完整三轴
          * ZYX 展开, 不能反映单轴归属。去重力验算: −4.04 − 9.81·sin(−22.7°) = −0.25 ≈ 0。 */
         {
-            const float pitch_g = chassis_IMU_data->Pitch * 0.01745329252f;
+            const float pitch_g = chassis_IMU_data->Pitch * DEGREE_2_RAD;
             st_in.acc_fwd = chassis_IMU_data->Accel[1] - 9.81f * sinf(pitch_g);
         }
         st_in.dt            = 0.001f;   /* 1 kHz 底盘任务 */
@@ -260,8 +248,8 @@ void  l_Alpha_beta_calculate(float l_motor_big_leg,float l_motor_small_leg,float
 {
     l_leg->l_alpha = (l_motor_big_leg - 3.49184f);
     l_leg->l_beta = -(l_motor_big_leg - l_motor_small_leg) + 6.60945f;
-    l_leg->l_alpha = wrap_angle(l_leg->l_alpha, -PI);
-    l_leg->l_beta  = protect_full_extension(wrap_angle(l_leg->l_beta, BETA_WRAP_LO));
+    l_leg->l_alpha = WrapAngleFrom(l_leg->l_alpha, -PI);
+    l_leg->l_beta  = protect_full_extension(WrapAngleFrom(l_leg->l_beta, BETA_WRAP_LO));
     l_leg->l_dalpha = l_motor_big_speed;
     l_leg->l_dbeta =l_motor_big_speed - l_motor_small_speed;
 
@@ -269,34 +257,10 @@ void  l_Alpha_beta_calculate(float l_motor_big_leg,float l_motor_small_leg,float
 
 float l_leg_theta_calculate(l_leg_Resolve *l_leg,int l_L,int l_theta)
 {
-    l_Point2D l_c,l_b,l_p,l_d,l_pd,l_bc;
-    l_c.l_x=-L_LEG_A*sin(-l_leg->l_alpha);
-    l_c.l_z=-L_LEG_A*cos(-l_leg->l_alpha);
-    l_b.l_x= L_LEG_A*sin(l_leg->l_beta+l_leg->l_alpha);
-    l_b.l_z=-L_LEG_A*cos(l_leg->l_beta+l_leg->l_alpha);
-    l_bc.l_x = l_c.l_x-l_b.l_x;
-    l_bc.l_z = l_c.l_z-l_b.l_z;
-    l_p.l_x=(l_b.l_x+l_c.l_x)/2;
-    l_p.l_z=(l_b.l_z+l_c.l_z)/2;
-    float l_BC = sqrt(pow(l_b.l_x - l_c.l_x, 2) + pow(l_b.l_z - l_c.l_z, 2));
-    float l_PD = sqrt(pow(L_LEG_B, 2) - pow((l_BC/2), 2));
-    float l_k = l_PD/l_BC;
-    l_pd.l_x = -l_k * l_bc.l_z ;
-    l_pd.l_z = l_k * l_bc.l_x;
-    l_d.l_x=l_pd.l_x+l_p.l_x;
-    l_d.l_z=l_pd.l_z+l_p.l_z;//�ֶ�
-    float l_l =  sqrt(pow(l_d.l_x, 2) + pow(l_d.l_z, 2));//�ȳ�
-    float  l_Theta = atan2(l_d.l_x,-l_d.l_z);//�ڽ�
-
-    if((l_L==1)  &&  (l_theta==0))
-    {
-        return l_l;
-    }
-    else if((l_L==0) && (l_theta==1))
-    {
-       return l_Theta;
-    }
-
+    const LegPose pose = LLegPose(l_leg);
+    if (l_L == 1 && l_theta == 0) return pose.length;
+    if (l_L == 0 && l_theta == 1) return pose.theta;
+    return NAN;
 }
 
 float l_leg_theta_rate_calculate(l_leg_Resolve *l_leg)

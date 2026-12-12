@@ -1,4 +1,5 @@
 #include "chassis.h"
+#include "user_lib.h"
 #include "chassis_actuators.h"
 #include "chassis_jump.h"
 #include "robot_def.h"
@@ -253,7 +254,7 @@ static void JitterUpdate(JitterWin_s *w, float x,
     }
     else
     {
-        w->center += 0.002f * (x - w->center);      /* τ≈0.5 s */
+        w->center = LowPassStep(w->center, x, 0.002f);      /* τ≈0.5 s */
         const uint8_t sign = (x >= w->center);
         if (sign != w->last_sign)
             w->cross++;
@@ -282,7 +283,7 @@ static void JitterUpdate(JitterWin_s *w, float x,
 /* 刷新电机反馈调试量,符号与ChassisTask中的控制量保持一致 */
 static void ChassisDbgUpdate()
 {
-    const float d2r = 0.01745329252f;
+    const float d2r = DEGREE_2_RAD;
 
     chassis_dbg.leg_pos[0] = r_front_8009_motor->measure.total_position;
     chassis_dbg.leg_pos[1] = r_behind_8009_motor->measure.total_position;
@@ -410,48 +411,13 @@ static uint8_t ChassisProtectedAirMask(uint8_t step_leg_mask)
     return GRF_GetAirMask() & normal_lqr_wheels;
 }
 
-#if WHEELLEG_JUMP_ENABLE
-/* 双腿受力拉开摆角差时，按支撑力和腿长增加差模纠偏刚度。
- * 常态差模入口已删(2026-11-23): 剪刀腿根因=承重髋静摩擦死区,已由
- * sigma_th 0.12 定版根治(e9f0732),旧 WHEELLEG_BALANCE_THETA_LEVEL 常态
- * 试验选项一并移除;本函数现仅由跳跃相位经 jump_ref.level_legs 启用
- * (蹲伏/蹬伸/落地)。 */
-volatile float theta_lvl_k = 15.0f;  /* N·m/rad */
-volatile float theta_lvl_db = 0.01f; /* rad */
-volatile float theta_lvl_max = 15.0f; /* N·m */
-volatile float theta_lvl_scl;
-volatile float theta_lvl_dth;
-volatile float theta_lvl_dbg;
-
-static void ChassisLevelLegs(uint8_t active, four_control_data *control)
-{
-    theta_lvl_dbg = 0.0f;
-    theta_lvl_dth = ten_balance_observe.l_theta - ten_balance_observe.r_theta;
-    const float leg_force = 0.5f * (grf_dbg.F_leg_l + grf_dbg.F_leg_r);
-    const float length = 0.5f * (ten_balance_observe.l_leg_length +
-                                 ten_balance_observe.r_leg_length);
-    /* 估计失效时回到站立增益，避免上一有效腿力放大当前摆矩。 */
-    theta_lvl_scl = 1.0f;
-    if (grf_dbg.valid_mask == GRF_AIR_BOTH)
-        theta_lvl_scl = fminf(8.0f, fmaxf(1.0f, leg_force * length / (50.0f * 0.25f)));
-    if (active)
-    {
-        const float error = LQR_PositionError(theta_lvl_dth, theta_lvl_db);
-        const float torque = -theta_lvl_k * theta_lvl_scl * error;
-        theta_lvl_dbg = fminf(theta_lvl_max, fmaxf(-theta_lvl_max, torque));
-        control->l_Tp += theta_lvl_dbg;
-        control->r_Tp -= theta_lvl_dbg;
-    }
-}
-#endif
-
 /* ===== 文件级任务状态（原 ChassisTask 内 static, 提为文件级供分区函数共用; 原名不变）===== */
 static uint32_t last_step_request;
 static uint32_t step_window_start_ms;
 static uint8_t  step_window_active;
 static uint8_t  step_arc_selected; /* 首侧命中时锁存，左右腿使用同一动作类型 */
 #if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_POSITION_HOLD
-static float position_integral;
+static PIDInstance position_pid = {.Ki = 2.0f, .IntegralLimit = 1.0f, .MaxOut = 1.0f, .dt = CHASSIS_TICK_S};
 #endif
 static uint8_t zero_force_last = 0;
 static uint8_t zero_confirm_last;
@@ -503,7 +469,7 @@ static uint8_t ChassisZeroForceEdge(uint8_t zero_force, uint8_t confirm_recovery
             ChassisJump_Reset();
 #endif
 #if WHEELLEG_JUMP_ENABLE || WHEELLEG_BALANCE_POSITION_HOLD
-            position_integral = 0.0f;
+            PIDSetIntegral(&position_pid, 0.0f);
 #endif
             last_wheel_block_mask = 0;
             rc_forward_last = CHASSIS_RC_FORWARD_INACTIVE;
@@ -562,7 +528,7 @@ static uint8_t ChassisZeroForceEdge(uint8_t zero_force, uint8_t confirm_recovery
             }
             else if (gyro_z_calib_stage == 2)
             {
-                bias_ema += 0.0001f * (gz - bias_ema); /* τ≈10s */
+                bias_ema = LowPassStep(bias_ema, gz, 0.0001f); /* τ≈10s */
                 gyro_z_bias = bias_ema;
             }
         }
@@ -757,75 +723,48 @@ static void ChassisCommandTargets(uint8_t protected_air_at_start,
     /* yaw_target 卷绕保护：目标始终与实测 yaw 取同一分支，LQR 的 x[2] 限在 ±π 内，
      * 防止 wz 长时间积分与分支卷绕差 2π 时 Tp 猛跳。 */
     float yaw_ref_err = ten_targets.yaw_target - ten_balance_observe.yaw;
-    yaw_ref_err -= 2.0f * PI * roundf(yaw_ref_err / (2.0f * PI));
+    yaw_ref_err = WrapPi(yaw_ref_err);
     ten_targets.yaw_target = ten_balance_observe.yaw + yaw_ref_err;
 
     *drive_out = drive;
     *turn_speed_out = turn_speed;
 }
 
-/* ===== 输出覆盖（2026-11-09 重做, 2026-11-14 增态6）=====
- * PD 段不经 LQR（手册第九章: 自救期强制不经 LQR/VMC 平衡通道）:
- * 态1~4/态6: Tp = rec_pd PD(cur-θ_body 连续目标), Tw 硬清零, 腿长力仍走腿长环。
- * 态7  : Tp = prot PD(追赶式目标), Tw 硬清零。
- * 态5  : LQR 正常输出乘 rec2_ramp 0->1 渐入(斜坡补 v2 缺的 Tp 钳位),
- *        腿长环/roll 补偿不乘(腿长目标经斜坡无跳变)。
- * LQR_calc 无内部状态, 覆盖安全。 */
+/* 恢复与翻身时用机体系摆角 PD 替换 LQR，轮矩置零。
+ * S4 按原比例交接摆矩和轮矩，腿长力及横滚在后续单独合成。 */
 static void ChassisApplyRecoveryOverride(float l_theta_body, float r_theta_body)
 {
-    if ((prone_rec_state == PRS_FLIP && prot_armed) ||
-        (prone_rec_state >= PRS_EXTEND && prone_rec_state <= PRS_PUSH) ||
-        prone_rec_state == PRS_QUICK)
+    const uint8_t flip = prone_rec_state == PRS_FLIP && prot_armed;
+    const uint8_t blend = prone_rec_state == PRS_LQR_RAMP;
+    if (!flip && !blend && prone_rec_state != PRS_QUICK &&
+        !(prone_rec_state >= PRS_EXTEND && prone_rec_state <= PRS_PUSH))
+        return;
+
+    /* 机体系连续目标过顶时先回绕误差。摆速加回 Gyro[0]，与机体系角度一致。 */
+    static PIDInstance swing[2];
+    swing[0].Kp = swing[1].Kp = flip ? prot_kp_theta : rec_pd_kp;
+    swing[0].Kd = swing[1].Kd = flip ? prot_kd_theta : rec_pd_kd;
+    swing[0].MaxOut = swing[1].MaxOut = flip ? prot_tp_max : rec_pd_tp_max;
+    const float left = WrapPi((flip ? ten_targets.l_theta_target : cur_l) - l_theta_body);
+    const float right = WrapPi((flip ? ten_targets.r_theta_target : cur_r) - r_theta_body);
+    const float lt4 = PIDCalculateWithRate(&swing[0], 0, left,
+        ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0], 0);
+    const float rt4 = PIDCalculateWithRate(&swing[1], 0, right,
+        ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0], 0);
+
+    if (blend)
     {
-        float l_tb, r_tb, kp, kd, tp_max;
-        if (prone_rec_state == PRS_FLIP)
-        {   /* 翻身: 追赶式目标(态7 内已写 ten_targets), prot 组增益 */
-            l_tb = ten_targets.l_theta_target;
-            r_tb = ten_targets.r_theta_target;
-            kp = prot_kp_theta; kd = prot_kd_theta; tp_max = prot_tp_max;
-        }
-        else
-        {   /* 伸腿保持/对齐/蹬地/折叠快转: 连续目标角, rec 组增益 */
-            l_tb = cur_l;
-            r_tb = cur_r;
-            kp = rec_pd_kp; kd = rec_pd_kd; tp_max = rec_pd_tp_max;
-        }
-        /* 阻尼项用机体系角速度(l_dtheta+Gyro[0], balance.c 里 l_dtheta 已减 Gyro[0]):
-         * 位置项 θ_body 是体系量, 阻尼必须同坐标系 —— 顶升时 pitch 快速变化,
-         * 世界系阻尼会引入额外力矩分量(外部审查实锤)。
-         * 位置误差必须 wrap: 目标 cur/追赶目标是连续累计角(可超 ±π), θ_body 是
-         * atan2 主值(±π 折返) —— 裸相减在动腿过顶(对齐翻越/折叠蹬地必经)后误差
-         * 跳 2π: PD 钳位饱和 + 追逐目标在折返空间符号反转 → 腿持续飞转直到段
-         * 超时(设计规范本就要求 wrap(目标−实测), 此前实现遗漏)。 */
-        float lt4 = kp * rec_wrap_pi(l_tb - l_theta_body)
-                    - kd * (ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0]);
-        float rt4 = kp * rec_wrap_pi(r_tb - r_theta_body)
-                    - kd * (ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0]);
-        LIMIT_MIN_MAX(lt4, -tp_max, tp_max);
-        LIMIT_MIN_MAX(rt4, -tp_max, tp_max);
-        four_control_datas.l_Tp = lt4;
-        four_control_datas.r_Tp = rt4;
-        four_control_datas.l_Tw = 0.0f;
-        four_control_datas.r_Tw = 0.0f;
-    }
-    else if (prone_rec_state == PRS_LQR_RAMP)
-    {   /* 交接混合: PD 支撑力随 ramp 退出、LQR 输出随 ramp 进入 —— 力连续不塌。
-         * 15:3x 实测教训: 纯 ramp(Tp*=乘子)会在交接瞬间撤掉撑住重力矩的 PD 力,
-         * LQR 又从 0 起步 → 机体塌。PD 用 cur/end(停在 θ_end) 与态3 同组增益;
-         * 误差同样必须 wrap —— 过顶对齐后 cur 带 2π 累计偏移, 裸相减会让
-         * "PD 支撑力"变成满钳位飞转力(见上方覆盖块注释)。 */
-        float lt4 = rec_pd_kp * rec_wrap_pi(cur_l - l_theta_body)
-                    - rec_pd_kd * (ten_balance_observe.l_dtheta + chassis_IMU_data->Gyro[0]);
-        float rt4 = rec_pd_kp * rec_wrap_pi(cur_r - r_theta_body)
-                    - rec_pd_kd * (ten_balance_observe.r_dtheta + chassis_IMU_data->Gyro[0]);
-        LIMIT_MIN_MAX(lt4, -rec_pd_tp_max, rec_pd_tp_max);
-        LIMIT_MIN_MAX(rt4, -rec_pd_tp_max, rec_pd_tp_max);
-        four_control_datas.l_Tp = lt4 * (1.0f - rec2_ramp)
-                                  + four_control_datas.l_Tp * rec2_ramp;
-        four_control_datas.r_Tp = rt4 * (1.0f - rec2_ramp)
-                                  + four_control_datas.r_Tp * rec2_ramp;
+        /* 交接时保留 PD 支撑，避免 LQR 从零起步时失去支撑。 */
+        four_control_datas.l_Tp = lt4 * (1.0f - rec2_ramp) + four_control_datas.l_Tp * rec2_ramp;
+        four_control_datas.r_Tp = rt4 * (1.0f - rec2_ramp) + four_control_datas.r_Tp * rec2_ramp;
         four_control_datas.l_Tw *= rec2_ramp;
         four_control_datas.r_Tw *= rec2_ramp;
+    }
+    else
+    {
+        four_control_datas.l_Tp = lt4;
+        four_control_datas.r_Tp = rt4;
+        four_control_datas.l_Tw = four_control_datas.r_Tw = 0.0f;
     }
 }
 
@@ -1085,7 +1024,7 @@ void ChassisTask()
      * dyaw 直接减。放在 BalanceObserve 后,后续所有消费者拿到去偏值。 */
     {
         const float yaw_raw = chassis_IMU_data->Yaw * DEGREE_2_RAD;
-        yaw_ctrl += rec_wrap_pi(yaw_raw - yaw_raw_prev) - gyro_z_bias * CHASSIS_TICK_S;
+        yaw_ctrl += WrapPi(yaw_raw - yaw_raw_prev) - gyro_z_bias * CHASSIS_TICK_S;
         yaw_raw_prev = yaw_raw;
         ten_balance_observe.yaw = yaw_ctrl;
         ten_balance_observe.dyaw = chassis_IMU_data->Gyro[2] - gyro_z_bias;
@@ -1102,8 +1041,8 @@ void ChassisTask()
      * balance.c:96 里 l_theta = θ_body − Pitch·rad, 加回来即得"腿相对机体竖直"
      * 的角 = 纯编码器运动学量, 与 IMU 姿态无关, 翻倒/欧拉角折返时依然有效
      * （数学恒等抵消, 非近似）。T3 监控、态4/5、输出闸、dbg 填充共用。 */
-    float pitch_rad = chassis_IMU_data->Pitch * 0.01745329252f;
-    float roll_rad  = chassis_IMU_data->Roll * 0.01745329252f;  /* S0 判定/dF_roll 共用 */
+    float pitch_rad = chassis_IMU_data->Pitch * DEGREE_2_RAD;
+    float roll_rad  = chassis_IMU_data->Roll * DEGREE_2_RAD;  /* S0 判定/dF_roll 共用 */
     float l_theta_body = ten_balance_observe.l_theta + pitch_rad;
     float r_theta_body = ten_balance_observe.r_theta + pitch_rad;
 
@@ -1313,7 +1252,7 @@ void ChassisTask()
             }
             ten_targets.ds_target = ten_targets.dyaw_target = 0.0f;
             ten_targets.yaw_target = ten_balance_observe.yaw +
-                rec_wrap_pi(ten_targets.yaw_target - ten_balance_observe.yaw);
+                WrapPi(ten_targets.yaw_target - ten_balance_observe.yaw);
             ten_targets.l_leg_length_target = park_ref.length[0];
             ten_targets.r_leg_length_target = park_ref.length[1];
             plan_l.length_step = park_ref.step[0];
@@ -1321,7 +1260,7 @@ void ChassisTask()
         }
         else
         {
-            /* 上拨取消时保留本拍收腿参考，下一拍由 S5 从实测腿长接回。 */
+            /* 下拨取消时保留本拍收腿参考，下一拍由 S5 从实测腿长接回。 */
             lift_anchor = lift_top = rec6_anchor = 0;
             ten_targets.l_leg_length_target = prev_len_l;
             ten_targets.r_leg_length_target = prev_len_r;
@@ -1398,14 +1337,13 @@ void ChassisTask()
         /* 和 LQR 共用死区，退出位置保持时清掉旧积分。 */
         const float error = LQR_PositionError(ten_balance_observe.s - ten_targets.s_target,
                                               feedback.position_deadband);
-        position_integral += 2.0f * error * 0.001f;
-        LIMIT_MIN_MAX(position_integral, -1.0f, 1.0f);
+        const float position_integral = PIDCalculateWithRate(&position_pid, 0, error, 0, 0);
         four_control_datas.l_Tw += position_integral;
         four_control_datas.r_Tw += position_integral;
     }
     else
     {
-        position_integral = 0.0f;
+        PIDSetIntegral(&position_pid, 0.0f);
     }
 #endif
 
@@ -1432,23 +1370,32 @@ void ChassisTask()
                                    ? step_plan_l.length_step / CHASSIS_TICK_S : 0.0f;
     const float r_length_speed_ref = step_arc_selected && (step_ref_mask & GRF_AIR_RIGHT)
                                    ? step_plan_r.length_step / CHASSIS_TICK_S : 0.0f;
-    float l_pid_out = leg_kp_pos * l_length_error + normal_kv * (l_length_speed_ref - l_dot);
-    float r_pid_out = leg_kp_pos * r_length_error + normal_kv * (r_length_speed_ref - r_dot);
     /* 腿长误差门限幅(南航金城 stand_PID MaxOut 思路,防恢复段目标跳变弹车):
      * |目标-实测| 超 rec_push_band 期间 PID 分量钳 ±rec_push_max,
      * 误差进带(正常平衡/行驶,误差毫米级)恢复全量 ±LEG_PID_OUT_MAX。 */
     float l_pid_max = (fabsf(l_length_error) > rec_push_band) ? rec_push_max : LEG_PID_OUT_MAX;
     float r_pid_max = (fabsf(r_length_error) > rec_push_band) ? rec_push_max : LEG_PID_OUT_MAX;
-    LIMIT_MIN_MAX(l_pid_out, -l_pid_max, l_pid_max);
-    LIMIT_MIN_MAX(r_pid_out, -r_pid_max, r_pid_max);
+    static PIDInstance leg_pid[2];
+    leg_pid[0].Kp = leg_pid[1].Kp = leg_kp_pos;
+    leg_pid[0].Kd = leg_pid[1].Kd = normal_kv;
+    leg_pid[0].MaxOut = l_pid_max;
+    leg_pid[1].MaxOut = r_pid_max;
+    float l_pid_out = PIDCalculateWithRate(&leg_pid[0], ten_balance_observe.l_leg_length,
+        control_targets->l_leg_length_target, l_dot, l_length_speed_ref);
+    float r_pid_out = PIDCalculateWithRate(&leg_pid[1], ten_balance_observe.r_leg_length,
+        control_targets->r_leg_length_target, r_dot, r_length_speed_ref);
     /* Roll 补偿（手册 §8.2）：右倾(roll<0)时右腿加力、左腿减力。
      * Roll 单位度 -> rad；Gyro[1] 为 roll 角速度(rad/s)。
      * PD 段(态1~4)与态7 倒地阶段 roll 无意义,补偿关闭;态5 起恢复。 */
     uint8_t rec_pd_stage = (prone_rec_state >= PRS_EXTEND && prone_rec_state <= PRS_PUSH)
                            || prone_rec_state == PRS_FLIP
                            || prone_rec_state == PRS_QUICK;
-    float dF_roll = rec_pd_stage ? 0.0f
-                               : ROLL_COMP_DIR * (roll_kp * (-roll_rad) - roll_kd * chassis_IMU_data->Gyro[1]);
+    /* 横滚限幅必须在恢复阶段的比例缩放之后。 */
+    static PIDInstance roll_pid = {.MaxOut = FLT_MAX};
+    roll_pid.Kp = roll_kp;
+    roll_pid.Kd = roll_kd;
+    float dF_roll = rec_pd_stage ? 0.0f : ROLL_COMP_DIR *
+        PIDCalculateWithRate(&roll_pid, roll_rad, 0, chassis_IMU_data->Gyro[1], 0);
     /* 重力前馈分阶段: S1(腿长整理)置零 —— 前腿承压/左腿摩擦位形要钳位全额出力,
      * +8N 伸腿向前馈会反向抵消收腿力(实测净拉力仅 22N);
      * S2/S3 用小前馈(倒地/顶升期腿不承全重,见 rec_gravity_ff 注释);
@@ -1533,15 +1480,6 @@ void ChassisTask()
         four_control_datas.r_Tleg = 0.0f;
     }
 
-#if WHEELLEG_JUMP_ENABLE
-    /* 常态差模入口已删(THETA_LEVEL,2026-11-23): level_legs 常态恒 0,
-     * 仅跳跃相位经 jump_ref.level_legs 置 1(蹲伏/蹬伸/落地)。 */
-    uint8_t level_legs = 0;
-    if (jump_ref.active)
-        level_legs = jump_ref.level_legs;
-    ChassisLevelLegs(!out_gate && prone_rec_state == PRS_DONE && !step_leg_mask && level_legs,
-                     &four_control_datas);
-#endif
     VMC_Calc(&four_control_datas, &r_leg_motor_torques, &r_leg);
     l_VMC_Calc(&four_control_datas, &l_leg_motor_torques, &l_leg);
 

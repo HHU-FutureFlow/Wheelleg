@@ -24,8 +24,8 @@ static void SuperCapRxCallback(CANInstance *_instance)
 
 SuperCapInstance *SuperCapInit(SuperCap_Init_Config_s *supercap_config)
 {
-    super_cap_instance = (SuperCapInstance *)malloc(sizeof(SuperCapInstance));
-    memset(super_cap_instance, 0, sizeof(SuperCapInstance));
+    super_cap_instance = calloc(1, sizeof *super_cap_instance);
+    if (!super_cap_instance) Error_Handler();
     
     supercap_config->can_config.can_module_callback = SuperCapRxCallback;
     super_cap_instance->can_ins = CANRegister(&supercap_config->can_config);

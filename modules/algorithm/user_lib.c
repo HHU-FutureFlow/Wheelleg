@@ -17,16 +17,11 @@
 #include "math.h"
 #include "main.h"
 
-#ifdef _CMSIS_OS_H
-#define user_malloc pvPortMalloc
-#else
-#define user_malloc malloc
-#endif
 
 void *zmalloc(size_t size)
 {
-    void *ptr = malloc(size);
-    memset(ptr, 0, size);
+    void *ptr = calloc(1, size);
+    if (!ptr && size) Error_Handler();
     return ptr;
 }
 

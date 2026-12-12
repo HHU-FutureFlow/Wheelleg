@@ -16,6 +16,19 @@
 #include "stdint.h"
 #include "bsp_can.h"
 
+
+/* DM 和 HT 共用的线性映射。调用者提供协议规定的范围与位宽（12 或 16 位）。
+ * 保留乘除顺序与截断方式，避免改变原有报文。 */
+static inline uint16_t MotorFloatToUint(float value, float low, float high, uint8_t bits)
+{
+    return (uint16_t)((value - low) * (float)((1u << bits) - 1u) / (high - low));
+}
+
+static inline float MotorUintToFloat(int value, float low, float high, uint8_t bits)
+{
+    return (float)value * (high - low) / (float)((1u << bits) - 1u) + low;
+}
+
 #define LIMIT_MIN_MAX(x, min, max) (x) = (((x) <= (min)) ? (min) : (((x) >= (max)) ? (max) : (x)))
 
 /**
@@ -127,6 +140,18 @@ typedef struct
     PID_Init_Config_s speed_PID;
     PID_Init_Config_s angle_PID;
 } Motor_Controller_Init_s;
+
+/* 统一三环参数和外部反馈绑定，各驱动仍单独决定方向、分组和使能时机。 */
+static inline void MotorControllerInit(Motor_Controller_s *ctrl, Motor_Controller_Init_s *cfg)
+{
+    PIDInit(&ctrl->current_PID, &cfg->current_PID);
+    PIDInit(&ctrl->speed_PID, &cfg->speed_PID);
+    PIDInit(&ctrl->angle_PID, &cfg->angle_PID);
+    ctrl->other_angle_feedback_ptr = cfg->other_angle_feedback_ptr;
+    ctrl->other_speed_feedback_ptr = cfg->other_speed_feedback_ptr;
+    ctrl->current_feedforward_ptr = cfg->current_feedforward_ptr;
+    ctrl->speed_feedforward_ptr = cfg->speed_feedforward_ptr;
+}
 
 /* 用于初始化CAN电机的结构体,各类电机通用 */
 typedef struct

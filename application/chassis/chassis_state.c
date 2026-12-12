@@ -1,4 +1,5 @@
 #include "chassis_state.h"
+#include "user_lib.h"
 #include "math.h"
 
 /* ============================================================================
@@ -232,7 +233,7 @@ void State_Update(const State_Input_s *in)
                 dlen = STATE_DLEN_MAX;
             if (dlen < -STATE_DLEN_MAX)
                 dlen = -STATE_DLEN_MAX;
-            st_dlen_filt[i] += STATE_DLEN_LPF * (dlen - st_dlen_filt[i]);
+            st_dlen_filt[i] = LowPassStep(st_dlen_filt[i], dlen, STATE_DLEN_LPF);
         }
         else
         {
