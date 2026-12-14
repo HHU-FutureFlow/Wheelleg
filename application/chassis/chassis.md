@@ -150,5 +150,5 @@ EP 可观测 jump_ph、jump_push_abort、
 jump_shrink_airok、jump_land_touched、four_control_datas.l_Tleg/r_Tleg 和 grf_dbg.air_mask。
 
 ## SBUS 使能、旋转与纵向保护（2026-12-11）
-SWA 的停放和使能见上文。正常遥控行驶时，右杆 X 轴两端继续请求左右自旋。悬空保护与跳跃执行期间不接收旋转请求。纵向过速保护依据平移速度执行，两侧轮输出均受缩放约束。状态观测见 chassis_state.c、打滑检测见 chassis_slip.c。
+SWA 的停放和使能见上文。正常遥控行驶时，右杆 X 轴两端继续请求左右自旋。悬空保护与跳跃执行期间不接收旋转请求。纵向过速保护仅在无有效遥控运动指令（松杆且非小陀螺/转向）时执行，两侧轮输出均受缩放约束；有指令行驶不削力。状态观测见 chassis_state.c、打滑检测见 chassis_slip.c。
 

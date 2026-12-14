@@ -71,7 +71,7 @@ volatile float leg_theta_offset_long_delta_rad = +0.01f;  /* rad，35 cm 相对�
 volatile float roll_kp    = 400.0f;     /* N/rad, roll 补偿刚度 */
 volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
 
-/* ===== 纵向过速保护（2026-12-10）=====
+/* ===== 纵向过速保护（2026-12-10 引入, 2026-12-12 改为仅无指令生效）=====
  * 【问题】轮地打滑 20~40% 时轮速虚高 -> ds 虚高 -> LQR 判"跑太快"多给反向力矩
  * -> 减速加深前倾 -> 轮子更轻、打滑更多，正反馈。
  * 实测 emberprobe-live-20261210-212652.csv: ds 冲到 0.81, phi -0.02->-0.45 rad,
@@ -79,24 +79,19 @@ volatile float roll_kd    = 20.0f;      /* N/(rad/s), roll 补偿阻尼 */
  * 【为何不做打滑识别】转向残差 e_w 在直线打滑时恒约 0; 加速度残差静置底噪
  * 0.23、打滑段 0.26 m/s^2 无法区分; IMU 积分速度 sigma=0.16 m/s 与打滑量同量级。
  * 现有传感器无法可靠区分"打滑"与"真的跑这么快"。
- * 【对策】只做过速保护: 超限持续 os_ticks 就把轮力矩缩到 os_scale, 让车靠自身
+ * 【对策】超限持续 os_ticks 就把轮力矩缩到 os_scale, 让车靠自身
  * 阻力退出打滑区, 而不是加大反向力矩与虚高速度对抗(那正是正反馈来源)。
- * 判据双路: 绝对上限 os_vmax, 或超指令 os_ratio 倍加绝对余量 os_margin
- * (余量同时防停车时 0*1.5=0 恒真导致的误触发)。相对判据还要求指令不低于
- * os_vmin —— 无指令时"超出指令 50%"没有物理意义, 见下方 os_vmin 说明。
+ * 【2026-12-12 门控】判据仅无有效遥控运动指令时武装(vx/wz 松杆 + 非小陀螺,
+ * 见 os_wz_idle): 原版绝对判据无条件生效, 正常遥控行驶 v_now 可超 os_vmax
+ * (满杆 1.5 m/s), 轮力矩被砍 40% 破坏平衡; 原相对判据(超指令倍率)在无指令
+ * 时恒不满足, 系死代码, 随之删除。本保护定位 = 松杆定点/站立时的打滑漂移
+ * 防护, 有指令时速度由 LQR 速度环自己管。
+ * 小陀螺必须排除: vx=0 但轮缘 0.24*6.0=1.44 m/s 必过限; 原地满杆转向轮缘
+ * 0.24*2.0=0.48 m/s, 叠加站立晃动(0.1~0.3 m/s 常态)会擦 0.6, 同样排除。
  * 仅作用 PRS_DONE 平衡行驶, 起立各段与跳跃不参与; 削的是轮力矩不是腿
  * (腿撑车高, 削腿直接塌)。 */
-volatile float    os_vmax   = 0.60f;    /* m/s, 绝对速度上限 */
-volatile float    os_ratio  = 1.5f;     /* 超指令倍率 */
-volatile float    os_margin = 0.10f;    /* m/s, 相对判据绝对余量兼停车防误触发 */
-volatile float    os_vmin   = 0.15f;    /* m/s, 相对判据的指令下限: 指令低于此值只认
-                                         * os_vmax 绝对上限。
-                                         * 2026-12-10 台架实测(223402.csv): 364 个
-                                         * os_active 样本中 326 个靠相对判据擦线触发,
-                                         * 最小触发 v_now 仅 0.103 —— 因为 vx=0 时阈值
-                                         * 退化成 os_margin=0.10。而站立平衡时轮子来回
-                                         * 转 0.1~0.3 m/s 是常态, 会被自己砍到 0.40 系数
-                                         * 搞失稳。加指令下限后无指令只认 0.60。 */
+volatile float    os_vmax    = 0.60f;   /* m/s, 绝对速度上限 */
+volatile float    os_wz_idle = 0.10f;   /* rad/s, 转向指令低于此视为无转向(ep 可调) */
 volatile uint16_t os_ticks  = 100u;     /* 连续超限拍数 = 0.1 s @1kHz */
 volatile float    os_scale  = 0.40f;    /* 过速时轮力矩缩放系数 */
 volatile uint8_t  os_active = 0;        /* ep 观测: 1=正在削力 */
@@ -985,13 +980,14 @@ void ChassisTask()
         static uint16_t os_cnt = 0;
         const float vx_cmd = fabsf(chassis_cmd_recv.vx);
         const float v_now  = 0.5f * (fabsf(l_wheel.l_dx) + fabsf(r_wheel.r_dx));
-        /* 相对判据只在真有前进指令时才有意义: vx=0 时阈值退化成 os_margin
-         * (0.10 m/s), 而站立平衡时轮子来回转 0.1~0.3 m/s 是常态 —— 会把自己
-         * 砍到 os_scale 系数搞失稳(见文件头 os_vmin 实测数据)。
-         * 无指令时只认绝对上限 os_vmax。 */
-        const uint8_t over = (v_now > os_vmax) ||
-                             (vx_cmd >= os_vmin &&
-                              v_now > vx_cmd * os_ratio + os_margin);
+        /* 仅无有效遥控运动指令时武装(2026-12-12, 依据见文件头): 有指令时正常
+         * 行驶速度可超 os_vmax, 削力破坏平衡。vx/wz 为 cmd 层死区+低通后的值,
+         * 松杆低通尾段(τ≈25ms)内不武装 —— 给减速过程留缓冲; 有指令瞬间
+         * 立即清零退出削力态。 */
+        const uint8_t cmd_idle = (vx_cmd < RC_DRIVE_ACTIVE_VX) &&
+                                 (fabsf(chassis_cmd_recv.wz) < os_wz_idle) &&
+                                 (chassis_cmd_recv.spin_command == 0);
+        const uint8_t over = cmd_idle && (v_now > os_vmax);
 
         if ((slip_gate_bypass != 0u || prone_rec_state == PRS_DONE) && over)
         {
