@@ -1,4 +1,5 @@
 #include "n630.h"
+#include "user_lib.h"
 #include "power_control.h"
 
 #include "bsp_dwt.h"
@@ -34,18 +35,9 @@ static float n630_read_ptr(const float *ptr, float fallback)
     return ptr ? *ptr : fallback;
 }
 
-static float n630_clampf(float value, float min, float max)
-{
-    if (value < min)
-        return min;
-    if (value > max)
-        return max;
-    return value;
-}
-
 static int32_t n630_limit_i32(float value)
 {
-    value = n630_clampf(value, (float)INT32_MIN, (float)INT32_MAX);
+    value = float_constrain(value, (float)INT32_MIN, (float)INT32_MAX);
     if (value >= 0.0f)
         return (int32_t)(value + 0.5f);
     return (int32_t)(value - 0.5f);
@@ -165,7 +157,7 @@ static uint8_t n630_send_current(N630MotorInstance *motor, float current_set)
     if (motor == NULL || motor->motor_can_instance == NULL)
         return 0;
 
-    current_set = n630_clampf(current_set, -N630_CURRENT_REF_LIMIT, N630_CURRENT_REF_LIMIT);
+    current_set = float_constrain(current_set, -N630_CURRENT_REF_LIMIT, N630_CURRENT_REF_LIMIT);
     current_a = current_set / N630_CURRENT_REF_SCALE;
     n630_write_i32_be(motor->motor_can_instance->tx_buff, n630_limit_i32(current_a * 1000.0f));
     return CANTransmit(motor->motor_can_instance, 1.0f);
@@ -231,21 +223,14 @@ N630MotorInstance *N630MotorInit(Motor_Init_Config_s *config)
     if (s_motor_count >= N630_MOTOR_CNT)
         return NULL;
 
-    instance = (N630MotorInstance *)malloc(sizeof(N630MotorInstance));
+    instance = calloc(1, sizeof *instance);
     if (instance == NULL)
         return NULL;
-    memset(instance, 0, sizeof(N630MotorInstance));
 
     instance->motor_type = config->motor_type;
     instance->motor_settings = config->controller_setting_init_config;
     instance->motor_settings.motor_reverse_flag = N630_DEFAULT_MOTOR_REVERSE;
-    PIDInit(&instance->motor_controller.current_PID, &config->controller_param_init_config.current_PID);
-    PIDInit(&instance->motor_controller.speed_PID, &config->controller_param_init_config.speed_PID);
-    PIDInit(&instance->motor_controller.angle_PID, &config->controller_param_init_config.angle_PID);
-    instance->motor_controller.other_angle_feedback_ptr = config->controller_param_init_config.other_angle_feedback_ptr;
-    instance->motor_controller.other_speed_feedback_ptr = config->controller_param_init_config.other_speed_feedback_ptr;
-    instance->motor_controller.current_feedforward_ptr = config->controller_param_init_config.current_feedforward_ptr;
-    instance->motor_controller.speed_feedforward_ptr = config->controller_param_init_config.speed_feedforward_ptr;
+    MotorControllerInit(&instance->motor_controller, &config->controller_param_init_config);
 
     controller_id = config->can_init_config.tx_id;
     config->can_init_config.id_type = CAN_ID_EXT;

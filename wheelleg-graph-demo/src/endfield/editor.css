@@ -1,0 +1,84 @@
+html[data-ui="endfield"] {
+  & .inspector {
+    flex: none; width: clamp(310px,23vw,400px); background: var(--panel); color: var(--ink);
+    border-color: var(--line); position: relative; inset: auto;
+  }
+  & .inspector-bar {
+    height: var(--tools); padding: 0 17px; color: var(--ink); font-weight: 700; font-size: 13px;
+  }
+  & .inspector-title { padding: 20px 18px 15px; border-top: 4px solid var(--ink); }
+  & .inspector-title .eyebrow { letter-spacing: 0; font-size: 12px; }
+  & .inspector-title h2 { font-size: 21px; font-weight: 800; margin: 5px 0 6px; }
+  & .inspector-title code { color: var(--muted); font-size: 11px; }
+  & .inspector-scroll { overflow-x: hidden; }
+  & .inspector-scroll > :is(.inspector-title,.detail-form) { animation: ef-row 200ms var(--snap); }
+  & .subview-button { justify-content: space-between; flex-direction: row-reverse; font-size: 13px; min-height: 36px; }
+  & .subview-actions small, & .field small, & .source-card small, & .appearance-hint { color: var(--muted); font-size: 11px; line-height: 1.6; }
+  & .detail-tabs { border: 0; padding: 0; gap: 0; background: var(--paper); }
+  & .detail-tabs button { color: var(--muted); font-size: 12px; padding: 9px 0; font-weight: 600; }
+  & .detail-tabs button.active { color: var(--panel); }
+  & .detail-tabs button:not(.active):hover { background: var(--chip); color: var(--ink); }
+  & .field>span, & .advanced-fields summary { color: var(--ink); font-size: 12px; font-weight: 600; }
+  & .detail-form { gap: 15px; }
+  & .field-pair { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  & .field, & .field-pair, & .advanced-fields { min-width: 0; }
+  & .field :is(input,textarea,select), & .dialog>input, & .access-card input, & .appearance-field input {
+    background: var(--paper); color: var(--ink); font-size: 13px; border: 1px solid var(--line); line-height: 1.65;
+    padding: 7px 9px;
+  }
+  & .appearance-field input[type=color] { padding: 2px; }
+  & .field .code-input { font-size: 12px; }
+  & .field textarea { resize: vertical; }
+  & .field :is(input,textarea,select):focus-visible { background: var(--panel); }
+  & .advanced-fields, & .detail-actions { border-color: var(--line); }
+  & .section-heading { border-top: 1px solid var(--line); padding-top: 16px; }
+  & .section-heading h3 { font-weight: 700; font-size: 15px; }
+  & .detail-form>.primary { min-height: 38px; font-size: 13px; }
+  & .detail-actions .button, & .button-row .button { font-size: 12px; padding: 0 12px; }
+  & .detail-actions .danger { margin-left: auto; }
+  & .back-link, & .connection-detail, & .check-label { color: var(--ink); font-size: 12px; }
+  & .check-label input { accent-color: var(--ink); }
+  & .boundary-notice, & .inline-note, & .source-card, & .port-list-item {
+    background: var(--paper); border: 0; color: var(--ink); line-height: 1.6; font-size: 12px; overflow-wrap: anywhere;
+  }
+  & .port-list-item { clip-path: var(--cut); }
+  & .port-list-item :is(svg,code,small), & .source-card code { color: inherit; font-size: 11px; }
+  & .port-list-item:hover { background: var(--accent); color: var(--black); }
+  & .quick-help { padding: 22px 18px; }
+  & .quick-help h2 { margin: 9px 0; }
+  & .quick-help p, & .quick-help dt { color: var(--muted); line-height: 1.8; }
+  & .quick-help dl { margin-top: 20px; }
+  & .quick-help dl div { padding: 11px 0; display: flex; justify-content: space-between; border-top: 1px solid var(--line); }
+  & .quick-help dd { font-weight: 600; }
+  & :is(.draft-notice,.message-bar.error,.form-error,.appearance-error) {
+    color: var(--ink); font-size: 12px; background: var(--panel); border: 1px solid var(--line);
+    border-left: 6px solid var(--accent); padding: 10px; animation: ef-row 200ms var(--snap);
+  }
+  & .message-bar { position: relative; z-index: 12; }
+  & .message-bar button { background: var(--chip); color: var(--ink); font-size: 12px; }
+  & .dialog-backdrop, & .appearance-dialog::backdrop { background: #10100f88; backdrop-filter: none; }
+  & .access-screen { background: var(--paper); }
+  & .dialog, & .access-card, & .appearance-dialog {
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-top: 5px solid var(--ink);
+    max-height: calc(100dvh - 24px); overflow: auto; animation: ef-modal 280ms var(--snap);
+  }
+  & .access-card>svg, & .dialog>svg, & .access-card p, & .appearance-heading span { color: var(--muted); }
+  & .appearance-preview { border-radius: 0; }
+  & .appearance-presets .button, & .appearance-field .button, & .appearance-actions .button { padding: 0 10px; }
+  @media (max-width: 1150px) and (min-width: 901px) {
+    & .inspector { width: 290px; }
+  }
+  @media (max-width: 900px) {
+    & .inspector:not([inert]) { position: absolute; inset: var(--tools) 0 0 auto; width: min(350px,92vw); }
+    & .inspector-bar { height: 46px; }
+    & :is(.inspector,.dialog,.appearance-dialog,.access-card) button { min-height: 44px; }
+    & .inspector .icon-button { min-width: 44px; }
+    & .field :is(input,textarea,select), & .dialog>input, & .access-card input { font-size: 16px; }
+  }
+  @media (max-width: 430px) {
+    & .appearance-dialog { padding: 12px; }
+    & .appearance-field { grid-template-columns: 52px 34px minmax(0,1fr) auto; gap: 4px; }
+    & .appearance-presets .button { font-size: 11px; padding: 0 6px; }
+  }
+}
+@keyframes ef-modal { from { clip-path: inset(0 0 100% 0); } to { clip-path: inset(0); } }

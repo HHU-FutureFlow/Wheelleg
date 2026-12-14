@@ -10,8 +10,8 @@ static uint8_t idx; // 用于记录当前的daemon instance数量,配合回调�
 
 DaemonInstance *DaemonRegister(Daemon_Init_Config_s *config)
 {
-    DaemonInstance *instance = (DaemonInstance *)malloc(sizeof(DaemonInstance));
-    memset(instance, 0, sizeof(DaemonInstance));
+    DaemonInstance *instance = calloc(1, sizeof *instance);
+    if (!instance) Error_Handler();
 
     instance->owner_id = config->owner_id;
     instance->reload_count = config->reload_count == 0 ? 100 : config->reload_count; // 默认值为100

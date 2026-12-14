@@ -61,8 +61,8 @@ IST8310Instance *IST8310Init(IST8310_Init_Config_s *config)
     // 这个变量只会用到一次,出了这个函数就没用了,所以不用分配空间,直接定义在栈上(因为多看一眼就会爆炸)
 
     // 分配空间,清除flash防止已经填充的垃圾值
-    IST8310Instance *ist = (IST8310Instance *)malloc(sizeof(IST8310Instance));
-    memset(ist, 0, sizeof(IST8310Instance));
+    IST8310Instance *ist = calloc(1, sizeof *ist);
+    if (!ist) Error_Handler();
 
     // c语言赋值从右到左,全部指向同一个地址(这些bspinstnace的父节点都是ist,即ist拥有这些instances)
     config->iic_config.id = config->gpio_conf_exti.id = config->gpio_conf_rst.id = ist;

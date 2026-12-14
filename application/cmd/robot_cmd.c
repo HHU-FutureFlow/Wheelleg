@@ -1,5 +1,6 @@
 // app
 #include "robot_def.h"
+#include "user_lib.h"
 #include "robot_cmd.h"
 // module
 #include "remote_control.h"
@@ -54,6 +55,9 @@ static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
  * 平衡变量、卡尔曼、EP 读数全部正常。 */
 static uint8_t rc_stopped = 1u;
 static uint8_t mouse_key_stopped;
+#if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_SBUS
+static uint8_t swa_park_requested; /* 仅从已使能状态上拨才进入受控停放。 */
+#endif
 #endif
 
 BMI088Instance *bmi088_test; // 云台IMU
@@ -172,7 +176,7 @@ static float wz_cmd_lpf;
  *          vx  = 前后速度指令 ds_cmd,单位 m/s,前进为正
  *          vy  = 未使用,恒0
  *          wz  = 转向角速度指令,单位 rad/s,左转为正
- *          chassis_mode = CHASSIS_WHEELLEG_DRIVE(行驶)，SW0 停放单独下发
+ *          chassis_mode = CHASSIS_WHEELLEG_DRIVE(行驶)，SW0 上拨请求停放
  *
  *        注意:本层只产生"操作手意图"(死区+缩放+低通),
  *        s_target/yaw_target 的锚定与积分在 chassis.c 目标生成层完成。
@@ -225,8 +229,8 @@ static void RemoteControlSet(const RC_ctrl_t *input)
                                                 : CHASSIS_RC_FORWARD_DEFLECTED;
 
     /* 一阶低通,柔化推杆冲击 */
-    vx_cmd_lpf += RC_CMD_LPF_ALPHA * (vx_cmd - vx_cmd_lpf);
-    wz_cmd_lpf += RC_CMD_LPF_ALPHA * (wz_cmd - wz_cmd_lpf);
+    vx_cmd_lpf = LowPassStep(vx_cmd_lpf, vx_cmd, RC_CMD_LPF_ALPHA);
+    wz_cmd_lpf = LowPassStep(wz_cmd_lpf, wz_cmd, RC_CMD_LPF_ALPHA);
 
     chassis_cmd_send.vx           = vx_cmd_lpf;
     chassis_cmd_send.wz           = wz_cmd_lpf;
@@ -252,19 +256,22 @@ static void RemoteStopSwitch(const RC_ctrl_t *input, uint8_t online)
     if (!online)
         return;
 
-    /* 【2026-12-04】SWA（CH7/SW0）改为纯电机使能开关：
-     *   上拨 = 失能（零力，不动腿）；下拨 = 使能。
-     * 原来"下拨=急停"会让底盘先收腿再停，台架调参时太碍事。
-     * 使能必须先"见过上挡"再下拨：上电时拨杆若正停在下挡，不会直接使能，
-     * 与 leg_gear_armed（SW2 先经中挡才接管腿长）同一套防误触思路。
-     * 失能只置 rc_stopped，下游不再下发收腿指令（见文件末尾），腿保持原姿态。 */
+    /* 上电上挡只解除防误触，不能为收腿而使能。运行中上拨则停止接收行驶意图，
+     * 保持停放请求直至下拨，让 1 kHz 底盘任务完成收腿和撤力。 */
     if (switch_is_up(input->rc.switch_right))
     {
+#if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_SBUS
+        if (!rc_stopped && !mouse_key_stopped)
+            swa_park_requested = 1u;
+#endif
         swa_armed  = 1u;
         rc_stopped = 1u;
     }
     else if (switch_is_down(input->rc.switch_right) && swa_armed)
     {
+#if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_SBUS
+        swa_park_requested = 0u;
+#endif
         rc_stopped        = 0u;
         mouse_key_stopped = 0u;
     }
@@ -472,13 +479,17 @@ static void ChassisControlSet(void)
 #endif
 
 #if WHEELLEG_REMOTE_MODE == WHEELLEG_REMOTE_SBUS
-    /* 【2026-12-04】SWA 失能不再触发收腿停放（park_command 保持 CHASSIS_PARK_RUN），
-     * 改为直接零力。掉线仍按 LINK_LOST 处理，保留原有掉线保护。
-     * ⚠ 下面的零力判定必须显式带上 rc_stopped：原代码 SBUS 分支只判
-     * mouse_key_stopped，靠 park_command=PARK_REQUEST 走"收腿→STOPPED"间接零力；
-     * 删掉收腿后如果不加 rc_stopped，SWA 上拨就完全失效（2026-12-04 实测踩到）。 */
+    /* 受控停放需要保留平衡控制，不能同时下发 ZERO_FORCE。停放中掉线或急停优先撤力。 */
     if (rc_stopped && !rc_online)
+    {
+        swa_park_requested = 0u;
         chassis_cmd_send.park_command = CHASSIS_PARK_LINK_LOST;
+    }
+    else if (swa_park_requested && !mouse_key_stopped)
+    {
+        chassis_cmd_send.park_command = CHASSIS_PARK_REQUEST;
+        return;
+    }
 #endif
     if (rc_stopped || mouse_key_stopped)
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;

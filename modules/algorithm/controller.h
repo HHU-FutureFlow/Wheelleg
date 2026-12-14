@@ -20,6 +20,7 @@
 #include "bsp_dwt.h"
 #include "arm_math.h"
 #include <math.h>
+#include <float.h>
 
 #ifndef abs
 #define abs(x) ((x > 0) ? x : -x)
@@ -91,7 +92,9 @@ typedef struct
     float Ref;
 
     uint32_t DWT_CNT;
-    float dt;
+    float dt; // 传统接口由 DWT 更新，外部速度接口由调用方给出秒数（纯 PD 可为 0）
+    float Bias; // 切换时锁存的保持量，与 P、I、D 一起参与输出限幅
+    uint8_t IntegralFrozen; // 冻结时保留 Iout，不累加
 
     PID_ErrorHandler_t ERRORHandler;
 } PIDInstance;
@@ -132,5 +135,15 @@ void PIDInit(PIDInstance *pid, PID_Init_Config_s *config);
  * @return float  PID计算输出
  */
 float PIDCalculate(PIDInstance *pid, float measure, float ref);
+
+/* 已有速度测量时使用。D = Kd * (ref_rate - measure_rate)，位置误差为零仍有阻尼。
+ * 积分按 pid->dt（秒）更新，IntegralLimit > 0 时独立钳位，MaxOut 限制合成输出。
+ * 预先回绕的角差可用 measure=0、ref=角差传入。普通电机环仍用 PIDCalculate。 */
+float PIDCalculateWithRate(PIDInstance *pid, float measure, float ref,
+                           float measure_rate, float ref_rate);
+
+/* 复位保留整定参数与周期，清理历史、偏置及冻结状态。预置积分以输出单位传入。 */
+void PIDReset(PIDInstance *pid);
+void PIDSetIntegral(PIDInstance *pid, float value);
 
 #endif

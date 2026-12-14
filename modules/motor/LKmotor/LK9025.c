@@ -52,9 +52,8 @@ static void LKMotorLostCallback(void *motor_ptr)
 
 LKMotorInstance *LKMotorInit(Motor_Init_Config_s *config)
 {
-    LKMotorInstance *motor = (LKMotorInstance *)malloc(sizeof(LKMotorInstance));
-    motor = (LKMotorInstance *)malloc(sizeof(LKMotorInstance));
-    memset(motor, 0, sizeof(LKMotorInstance));
+    LKMotorInstance *motor = calloc(1, sizeof *motor);
+    if (!motor) Error_Handler();
 
     motor->motor_settings = config->controller_setting_init_config;
     PIDInit(&motor->current_PID, &config->controller_param_init_config.current_PID);

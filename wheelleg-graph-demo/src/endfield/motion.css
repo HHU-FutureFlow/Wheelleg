@@ -1,0 +1,165 @@
+/* 画布只在换视图时重新挂载。用子元素的遮罩揭示内容，不动 React Flow 管理的坐标。 */
+html[data-ui="endfield"] {
+  & .motion-level {
+    display: flex; align-items: center; justify-content: center; gap: 6px; flex: none;
+    height: 33px; padding: 0 10px; font-size: 11px; background: #30302f; color: #eee;
+    clip-path: var(--cut);
+  }
+  & .motion-level:hover, & .motion-level:focus-visible { background: var(--accent); color: var(--black); }
+  & .motion-level[aria-pressed=false] { background: transparent; }
+  & .motion-level[aria-pressed=false]:not(:hover) { color: #c2c2c2; }
+  & .signal-pulse { pointer-events: none; fill: none; opacity: 0; }
+  & .signal-pulse path { stroke-dasharray: .13 1; stroke-linecap: round; stroke-width: 7; stroke: var(--black); }
+  & .signal-pulse path+path { stroke: var(--accent); stroke-width: 4; }
+  & .detail-tabs { position: relative; isolation: isolate; }
+  & .detail-tabs button { flex: 1 1 0; min-width: 0; padding-inline: 0; }
+  & .detail-tabs::before {
+    content: ""; position: absolute; inset: 0 auto 0 0; width: calc(100% / 3);
+    background: var(--ink); z-index: -1; pointer-events: none;
+    transition: transform 220ms var(--mech);
+  }
+  & .detail-tabs[data-tab=ports]::before { transform: translateX(100%); }
+  & .detail-tabs[data-tab=source]::before { transform: translateX(200%); }
+  & .detail-tabs button.active { background: transparent; }
+  & .detail-tabs button.active:hover { color: var(--panel); }
+  & .directory[inert], & .inspector[inert] {
+    display: none; position: absolute; inset: 0 auto 0 0; z-index: 11;
+    opacity: 0; translate: -42px 0; pointer-events: none;
+  }
+  & .inspector[inert] { inset: 0 0 0 auto; translate: 42px 0; }
+  & .project-picker:has([aria-busy=true])::after {
+    content: ""; position: absolute; inset: auto 0 0; height: 3px;
+    background: var(--accent); transform-origin: left; pointer-events: none;
+  }
+  @media (max-width: 1200px) {
+    & .motion-level span { display: none; }
+    & .motion-level { padding: 0; width: 33px; }
+  }
+  @media (max-width: 900px) {
+    & .directory[inert], & .inspector[inert] { top: var(--tools); }
+    & .inspector[inert] { width: min(350px,92vw); }
+    & .motion-level { width: 44px; }
+  }
+  @media (max-width: 450px) {
+    & .service { gap: 0; font-size: 0; }
+    & .command-end { gap: 2px; }
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-ui="endfield"][data-motion="full"] {
+    & .app-shell[data-flow=back] {
+      --from-x: 100%; --to-x: 0%; --drift: -18px;
+      --sweep-start: 112%; --sweep-end: -12%;
+    }
+    & .app-shell[data-flow=enter] {
+      --from-x: 0%; --to-x: 100%; --drift: 18px;
+      --sweep-start: -12%; --sweep-end: 112%;
+    }
+    & .app-shell:is([data-flow=enter],[data-flow=back]) .react-flow::after {
+      content: ""; position: absolute; inset: 0; z-index: 4; pointer-events: none;
+      background: var(--hatch) left/5% 100% no-repeat, linear-gradient(90deg,var(--trace) 0 3px,var(--accent) 3px 9px,transparent 9px) 5.3% 0/10px 100% no-repeat;
+      animation: ef-transit 400ms var(--mech) both;
+    }
+    & .react-flow__node-function > div {
+      animation: ef-block 310ms var(--snap) var(--arrival,0ms) backwards;
+    }
+    & [data-flow=back] .react-flow__node-function > div { animation-delay: var(--return,0ms); }
+    & [data-flow=replace] .react-flow__node-function > div { animation: ef-project 280ms var(--snap) backwards; }
+    & .react-flow__node-function:is(:focus-within,:hover,.dragging) > div { animation-duration: 0ms; animation-delay: 0ms; }
+    & .react-flow__edges { animation: ef-circuit 370ms var(--mech) backwards; }
+    & .edge-label { animation: ef-caption 230ms var(--snap) 140ms backwards; }
+    & .edge-label.selected { animation: ef-focus 180ms var(--snap); }
+    & .signal-pulse { animation: ef-current 590ms cubic-bezier(.32,0,.25,1) both; }
+    & .react-flow__edge-path { transition: opacity 200ms var(--snap), stroke-width 180ms var(--snap); }
+    & .function-node.is-selected::before { animation: ef-sweep 250ms var(--snap); }
+    & .node-header>svg, & .node-enter svg, & .sample>svg:last-child, & .entry, & .locate svg {
+      transition: translate 180ms var(--snap), rotate 220ms var(--snap);
+    }
+    & .node-enter:hover svg, & .sample:hover>svg:last-child { translate: 2px -2px; }
+    & .directory-row:hover .entry { translate: 3px 0; }
+    & .locate:hover svg { rotate: 90deg; }
+    & .directory-row[data-active=true] { animation: ef-wipe 240ms var(--mech) !important; }
+    & .directory-row[data-active=true] .entry b { animation: ef-slot 240ms var(--snap); }
+    & .wordmark svg path:last-child { animation: ef-stamp 380ms var(--snap); }
+    & .scene-summary h1, & .scene-breadcrumbs button[aria-current=page] { animation: ef-heading 300ms var(--snap); }
+    & .scene-summary dd { animation: ef-slot 320ms var(--snap) backwards; }
+    & .scene-summary dl>div:nth-child(2) dd { animation-delay: 45ms; }
+    & .scene-summary dl>div:nth-child(3) dd { animation-delay: 90ms; }
+    & .scene-summary .kicker i { transform-origin: right; animation: ef-sweep 380ms var(--snap); }
+    & .directory, & .inspector {
+      transition: translate 280ms var(--snap), opacity 180ms linear, display 280ms allow-discrete;
+    }
+    & :is(.directory,.inspector)[inert] {
+      transition: translate 190ms var(--mech), opacity 165ms linear, display 190ms allow-discrete;
+    }
+    @starting-style {
+      & .directory:not([inert]) { opacity: 0; translate: -42px 0; }
+      & .inspector:not([inert]) { opacity: 0; translate: 42px 0; }
+    }
+    & .inspector-scroll>.inspector-title { animation: ef-heading 240ms var(--snap); }
+    & .inspector-scroll>.detail-form[data-step="1"] { --tab-shift: 22px; animation: ef-tab 230ms var(--snap); }
+    & .inspector-scroll>.detail-form[data-step="-1"] { --tab-shift: -22px; animation: ef-tab 230ms var(--snap); }
+    & .detail-form .port-list-item, & .detail-form .source-card { animation: ef-row 200ms var(--snap) backwards; }
+    & .detail-form :is(.port-list-item,.source-card):nth-of-type(2) { animation-delay: 38ms; }
+    & .detail-form :is(.port-list-item,.source-card):nth-of-type(n+3) { animation-delay: 76ms; }
+    & .inspector-scroll .button.primary:enabled { animation: ef-ready 220ms var(--snap); }
+    & .node-explanation.expanded .explanation-row { animation: ef-heading 220ms var(--snap); }
+    & .project-picker:has([aria-busy=true])::after { animation: ef-sweep 550ms var(--snap); }
+    & .react-flow__minimap { animation: ef-inset 260ms var(--snap); }
+    & .zoom-dock { animation: ef-row 260ms var(--snap) 90ms backwards; }
+    & .zoom-dock button, & .toolbar-actions button, & .panel-switch, & .command-bar button { transition: translate 100ms var(--snap); }
+    & button:is(.panel-switch,.compact,.motion-level):active:not(:disabled), & .zoom-dock button:active { translate: 0 2px; }
+    & .console-status strong[data-saving=false] svg { animation: ef-stamp 260ms var(--snap); }
+    & .command-end button svg, & .panel-switch svg { animation: ef-stamp 260ms var(--snap); }
+    & .panel-switch[aria-expanded=true] svg { animation: ef-lock 260ms var(--snap); }
+    & .blank-state .wheel-leg { animation: ef-inset 440ms var(--snap); }
+    & .blank-state .wheel-leg>g:last-child { animation: ef-assemble 560ms var(--snap); }
+    & .blank-state :is(h1,p,.button) { animation: ef-row 320ms var(--snap) 160ms backwards; }
+    & .appearance-preview > * {
+      transition: background-color 220ms var(--mech), color 180ms var(--mech), border-color 220ms var(--mech);
+    }
+    & .palette-mode[aria-pressed=true] svg { animation: ef-lock 240ms var(--snap); }
+    &::view-transition { pointer-events: none; }
+    &::view-transition-old(root) { animation: none; }
+    &::view-transition-new(root) { animation: ef-theme-in 390ms var(--mech); }
+    &[data-theme=light]::view-transition-new(root) { animation-name: ef-theme-out; }
+  }
+}
+
+/* 精简模式仅保留短促的选中反馈，系统减少动态效果优先。 */
+html[data-ui="endfield"][data-motion="calm"] {
+  & *, & *::before, & *::after { animation: none !important; transition: none !important; }
+  @media (prefers-reduced-motion:no-preference) {
+    & .detail-tabs::before { transition: transform 110ms var(--snap) !important; }
+  }
+}
+
+@keyframes ef-transit {
+  from { transform: translateX(var(--sweep-start)) skewX(-6deg); opacity: 0; }
+  24%,68% { opacity: .78; }
+  to { transform: translateX(var(--sweep-end)) skewX(-6deg); opacity: 0; }
+}
+@keyframes ef-block {
+  from { clip-path: inset(0 var(--to-x,0%) 0 var(--from-x,0%)); opacity: .08; }
+  to { clip-path: inset(-12px); opacity: 1; }
+}
+@keyframes ef-project { from { opacity: .25; clip-path: inset(12% 0); } to { opacity: 1; clip-path: inset(-12px); } }
+@keyframes ef-circuit { from { opacity: .05; } 42% { opacity: .34; } to { opacity: 1; } }
+@keyframes ef-caption { from { opacity: 0; translate: 0 5px; } }
+@keyframes ef-focus { from { clip-path: inset(0 40%); } to { clip-path: inset(0); } }
+@keyframes ef-current {
+  from { stroke-dashoffset: .14; opacity: 0; }
+  10%,80% { opacity: 1; }
+  to { stroke-dashoffset: -1; opacity: 0; }
+}
+@keyframes ef-slot { from { translate: 0 9px; opacity: .25; clip-path: inset(0 0 55%); } to { clip-path: inset(0); } }
+@keyframes ef-stamp { from { translate: 0 -5px; opacity: .18; } }
+@keyframes ef-lock { from { rotate: -18deg; opacity: .4; } }
+@keyframes ef-heading { from { translate: var(--drift,12px) 0; opacity: .25; } }
+@keyframes ef-tab { from { translate: var(--tab-shift) 0; opacity: .42; } }
+@keyframes ef-inset { from { clip-path: inset(85% 0 0 85%); } to { clip-path: inset(0); } }
+@keyframes ef-assemble { from { opacity: 0; translate: 0 -18px; } }
+@keyframes ef-ready { from { clip-path: inset(0 10% 0 0); } }
+@keyframes ef-theme-in { from { clip-path: polygon(115% 0,115% 0,100% 100%,100% 100%); } to { clip-path: polygon(0 0,115% 0,100% 100%,-15% 100%); } }
+@keyframes ef-theme-out { from { clip-path: polygon(0 0,0 0,-15% 100%,0 100%); } to { clip-path: polygon(0 0,115% 0,100% 100%,0 100%); } }

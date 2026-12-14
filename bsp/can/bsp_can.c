@@ -95,10 +95,9 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
         }
     }
 
-    instance = (CANInstance *)malloc(sizeof(CANInstance));
+    instance = calloc(1, sizeof *instance);
     if (instance == NULL)
         return NULL;
-    memset(instance, 0, sizeof(CANInstance));
 
     instance->can_handle = config->can_handle;
     instance->tx_id = config->tx_id;

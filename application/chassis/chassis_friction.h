@@ -23,6 +23,15 @@ extern const float wheel_friction_nm[2];
 
 /* ===== 对外接口 ===== */
 
+/* 台架以左、右为 0、1，每侧以前、后为 0、1。参数表保留 EP 的右腿在前顺序。 */
+static inline float JointFrictionNm(unsigned side, unsigned joint)
+{
+    return joint_friction_nm[(1u - side) * 2u + joint];
+}
+
+/* 原始电机轴方向的平滑摩擦前馈，限幅由对应的输出路径执行。 */
+float FrictionFeedforward(float speed, float friction, float smoothing);
+
 /* 虚拟腿长的逆解与台架一致。关节在机体系为 θ∓β/2，
  * 左腿按 VMC 输出约定换回电机轴坐标（motor_sign: 右腿 1.0f, 左腿 -1.0f）。
  * 重锚和静止拍的长度增量为零。 */

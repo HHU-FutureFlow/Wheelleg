@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, createContext, useContext } from 'react';
-import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, BaseEdge, EdgeLabelRenderer, getBezierPath, getSmoothStepPath, getStraightPath, useNodesState, useEdgesState, useReactFlow, useUpdateNodeInternals, Panel, SelectionMode } from '@xyflow/react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useImperativeHandle, createContext, useContext } from 'react';
+import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, BaseEdge, EdgeLabelRenderer, getBezierPath, getSmoothStepPath, getStraightPath, useNodesState, useEdgesState, useReactFlow, useStore, useUpdateNodeInternals, Panel, SelectionMode, MarkerType } from '@xyflow/react';
 import type { Node, NodeProps, Edge, EdgeProps, Connection, Viewport } from '@xyflow/react';
 import { Activity, SlidersHorizontal, Cpu, ArrowUpRight, ChevronDown, ChevronRight, Plus, Maximize, Layers, Code2, GitFork } from 'lucide-react';
 import { groupContains, newEdge, sourceLabel, explanationOf } from '../shared/model.ts';
@@ -7,17 +7,21 @@ import type { Project, Port, Operation, Point, EdgeView, SourceRef, NodeExplanat
 import type { Commit } from './api.ts';
 import AnnotationCard from './AnnotationCard.tsx';
 import ExplanationCard from './ExplanationCard.tsx';
+import { CanvasTools } from './endfield/CanvasTools.tsx';
+import { useSceneCamera } from './endfield/useSceneCamera.ts';
+import { continuousSegment, motion } from './endfield/motion.ts';
 import { appearanceAttributes } from './blockAppearance.ts';
 
 export type Selection = { kind: 'node' | 'port' | 'edge' | 'group'; id: string; panel?: 'source' } | null;
 type Actions = { select: (selection: Selection) => void; toggle: (id: string) => void; route: (id: string, points: Point[]) => void; enter: (sceneId: string) => void; resize:(id:string,position:Point,width:number,height:number,revision:number)=>void };
 const ActionsContext = createContext<Actions>({ select: () => {}, toggle: () => {}, route: () => {}, enter: () => {}, resize:()=>{} });
-type NodeData = { label: string; description: string; kind: string; status: string; ports: Port[]; sourceRefs?: SourceRef[]; detailSceneId?: string; explanation?:NodeExplanation; metadata?:Record<string,unknown>; revision?:number; group?: boolean; collapsed?: boolean; count?: number; inspected?: boolean; appearance?: BlockAppearance };
+type NodeData = { ordinal?:number; label: string; description: string; kind: string; status: string; ports: Port[]; sourceRefs?: SourceRef[]; detailSceneId?: string; explanation?:NodeExplanation; metadata?:Record<string,unknown>; revision?:number; group?: boolean; collapsed?: boolean; count?: number; inspected?: boolean; appearance?: BlockAppearance };
 type FlowNode = Node<NodeData>;
-type FlowEdge = Edge<{ view: EdgeView; kind: string }>;
+type FlowEdge = Edge<{ view: EdgeView; kind: string; focused?:boolean; highlighted?: boolean; muted?:boolean; modern?:boolean; traceKey?:string }>;
 
 const FunctionNode = memo(function FunctionNode({ id, data, selected }: NodeProps<FlowNode>) {
   const actions = useContext(ActionsContext);
+  const flow = useReactFlow();
   const updateInternals=useUpdateNodeInternals();
   useEffect(()=>{const frame=requestAnimationFrame(()=>updateInternals(id));return()=>cancelAnimationFrame(frame);},[id,data.ports,data.collapsed,updateInternals]);
   const appearance = appearanceAttributes(data.appearance);
@@ -29,9 +33,19 @@ const FunctionNode = memo(function FunctionNode({ id, data, selected }: NodeProp
   const outputs = data.ports.filter(p => p.direction === 'output').sort((a,b) => a.order-b.order);
   const Icon = data.group ? Layers : data.kind === 'decision' ? GitFork : data.kind === 'input' || data.kind === 'boundary-input' ? Activity : data.kind === 'control' ? SlidersHorizontal : data.kind === 'output' || data.kind === 'boundary-output' ? ArrowUpRight : Cpu;
   return <div className={`function-node kind-${data.kind} ${selected || data.inspected ? 'is-selected' : ''}`} {...appearance} data-testid={`graph-node-${id}`}>
-    <div className="node-header"><Icon size={17}/><strong>{data.label}</strong><span className={`node-dot status-${data.status}`} title={data.status}/>{data.group && <button className="icon-button nodrag" aria-label={`展开 ${data.label}`} onClick={e => {e.stopPropagation();actions.toggle(id);}}><ChevronRight size={16}/></button>}</div>
-    <div className="node-description">{data.group ? `${data.count} 个功能块 · 分组已收起` : data.description || '填写功能说明，连接输入与输出'}</div>
-    {data.explanation&&<ExplanationCard value={data.explanation}/>}
+    <div className="node-header" data-kind={data.kind}>{data.ordinal && <b aria-hidden="true">{String(data.ordinal).padStart(2,'0')}</b>}<Icon size={17}/><strong>{data.label}</strong><span className={`node-dot status-${data.status}`} title={data.status}/>{data.group && <button className="icon-button nodrag" aria-label={`展开 ${data.label}`} onClick={e => {e.stopPropagation();actions.toggle(id);}}><ChevronRight size={16}/></button>}</div>
+    <div className="node-body" style={!data.ordinal?{display:'contents'}:undefined}>
+      <div className="node-description">{data.group ? `${data.count} 个功能块 · 分组已收起` : data.description || '填写功能说明，连接输入与输出'}</div>
+      {data.explanation&&<ExplanationCard value={data.explanation}/>}
+      {data.ordinal && data.explanation && <div className="node-summary">
+        <div><b>{String(data.ordinal).padStart(2,'0')}</b><i/><Icon size={32}/></div>
+        <strong title={data.label}>{data.label}</strong>
+        <button className="nodrag" aria-label={'放大阅读 '+data.label} onClick={e=>{
+          e.stopPropagation();
+          void flow.fitView({nodes:[{id}],maxZoom:1.15,padding:.28,duration:motion(260)});
+        }}><Maximize size={19}/>放大阅读</button>
+      </div>}
+    </div>
     {!data.group && (data.sourceRefs?.length ? <button className="node-source nodrag" title={data.sourceRefs.map(ref=>`${ref.rootId}/${sourceLabel(ref,true)}${ref.symbol?' → '+ref.symbol:''}`).join('\n')} aria-label={`关联资料 ${data.label}`} onClick={e=>{e.stopPropagation();actions.select({kind:'node',id,panel:'source'});}}><Code2 size={12}/><span><code>{sourceLabel(data.sourceRefs[0])}{data.sourceRefs.length>1?` +${data.sourceRefs.length-1}`:''}</code>{data.sourceRefs[0].symbol&&<small>{data.sourceRefs[0].symbol}</small>}</span><ChevronRight size={11}/></button> : <div className="node-source missing"><Code2 size={12}/>{data.kind.startsWith('boundary-')?'上层接口映射':'关联资料（可选）'}</div>)}
     <div className="node-ports">{Array.from({length:Math.max(inputs.length,outputs.length,1)},(_,index)=><div className="port-row" key={index}>
       {(['input','output'] as const).map(direction=>{
@@ -47,26 +61,48 @@ const FunctionNode = memo(function FunctionNode({ id, data, selected }: NodeProp
   </div>;
 });
 
+function signalColor(kind?:string,modern?:boolean) {
+  if(modern)return 'var(--wire)';
+  return kind==='control'?'#b69ce7':kind==='transition'?'#d7a3ba':kind==='force'?'#e7b667':'#58c9c3';
+}
+
 function RoutedEdge(props: EdgeProps<FlowEdge>) {
-  const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, selected, data, markerEnd, label } = props;
+  const { id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data, markerEnd, label } = props;
+  const selected=data?.modern ? data.focused : props.selected;
   const actions = useContext(ActionsContext); const { screenToFlowPosition } = useReactFlow();
   const [points,setPoints] = useState<Point[]>(data?.view.waypoints || []);
   const drag = useRef<{ index:number; start:Point } | null>(null);
   useEffect(()=>{setPoints(data?.view.waypoints || []);},[data?.view]);
   const positions = [{x:sourceX,y:sourceY},...points,{x:targetX,y:targetY}];
-  let path=''; let center:Point={x:(sourceX+targetX)/2,y:(sourceY+targetY)/2};
+  let path='', trace=''; let center:Point={x:(sourceX+targetX)/2,y:(sourceY+targetY)/2};
   for(let i=0;i<positions.length-1;i++){
     const a=positions[i],b=positions[i+1];
     const args={sourceX:a.x,sourceY:a.y,targetX:b.x,targetY:b.y,sourcePosition:i===0?sourcePosition:Position.Right,targetPosition:i===positions.length-2?targetPosition:Position.Left};
     const [segment,cx,cy]=(data?.view.style==='straight'?getStraightPath(args):data?.view.style==='smoothstep'?getSmoothStepPath({...args,borderRadius:12}):getBezierPath({...args,curvature:0.35}));
-    path+=segment+' '; if(i===Math.floor((positions.length-2)/2))center={x:cx,y:cy};
+    path+=segment+' ';
+    if (data?.traceKey) trace+=i===0 ? segment : continuousSegment(segment);
+    if(i===Math.floor((positions.length-2)/2))center={x:cx,y:cy};
   }
-  const color=data?.kind==='control'?'#b69ce7':data?.kind==='transition'?'#d7a3ba':data?.kind==='force'?'#e7b667':'#58c9c3';
+  // 短连线的端口之间空间很窄，标签居中并让出两端的拖动区。
+  const gap=targetX-sourceX;
+  const short=data?.modern && gap>0 && gap<120 && Math.abs(targetY-sourceY)<100;
+  if(short)center={x:(sourceX+targetX)/2,y:(sourceY+targetY)/2};
+  const color=signalColor(data?.kind,data?.modern);
+  const dash=data?.kind==='transition'?'7 4':data?.modern && data?.kind==='control'?'2 3':undefined;
+  const width=selected || data?.highlighted ? 2.8 : data?.modern && data.kind==='force' ? 3.3 : 1.8;
   return <>
-    <BaseEdge id={id} path={path} markerEnd={markerEnd} style={{stroke:color,strokeWidth:selected?2.8:1.8,strokeDasharray:data?.kind==='transition'?'7 4':undefined}} interactionWidth={22}/>
+    {data?.modern && !data.muted && <path className="wire-underlay" d={path} fill="none" pointerEvents="none" aria-hidden="true"/>}
+    <BaseEdge id={id} path={path} markerEnd={markerEnd} style={{stroke:color,strokeWidth:width,strokeDasharray:dash,opacity:data?.muted?0.24:1}} interactionWidth={22}/>
+    {data?.traceKey && <g key={data.traceKey} className="signal-pulse" aria-hidden="true">
+      <path d={trace} pathLength={1}/><path d={trace} pathLength={1}/>
+    </g>}
     <EdgeLabelRenderer>
-      {(label || selected) && <div className={`edge-label nodrag nopan ${selected?'selected':''}`} style={{transform:`translate(-50%,-50%) translate(${center.x}px,${center.y}px)`}}>
-        {label && <span>{String(label)}</span>}{selected&&<button title="添加走线点" aria-label="添加走线点" data-testid={`route-add-${id}`} onClick={()=>{const next=[...points,{x:center.x,y:center.y}];setPoints(next);actions.route(id,next);}}><Plus size={12}/></button>}
+      {(label || selected) && <div data-muted={data?.muted} data-highlighted={data?.highlighted} className={`edge-label nodrag nopan ${selected?'selected':''}`} style={{transform:`translate(-50%,-50%) translate(${center.x}px,${center.y}px)`}}>
+        {label && (data?.modern
+          ? <button type="button" className={short?'signal-name short':'signal-name'} onClick={()=>actions.select({kind:'edge',id})}
+              title={String(label)} style={{maxWidth:short && !selected ? Math.max(22,gap-22) : 140}}>{String(label)}</button>
+          : <span>{String(label)}</span>)}
+        {selected&&<button title="添加走线点" aria-label="添加走线点" data-testid={`route-add-${id}`} onClick={()=>{const next=[...points,{x:center.x,y:center.y}];setPoints(next);actions.route(id,next);}}><Plus size={12}/></button>}
       </div>}
       {selected&&points.map((point,index)=><button key={index} className="waypoint nodrag nopan" aria-label={`走线点 ${index+1}`} title="拖动调整；右键删除" style={{transform:`translate(-50%,-50%) translate(${point.x}px,${point.y}px)`}}
         onPointerDown={e=>{e.stopPropagation();e.currentTarget.setPointerCapture(e.pointerId);drag.current={index,start:point};}}
@@ -77,16 +113,34 @@ function RoutedEdge(props: EdgeProps<FlowEdge>) {
   </>;
 }
 const nodeTypes={function:FunctionNode}; const edgeTypes={routed:RoutedEdge};
-type Props={project:Project;sceneId:string;enterScene:(sceneId:string)=>void;selection:Selection;select:(s:Selection)=>void;commit:Commit;onSelectedNodes:(ids:string[])=>void;onAppearance:(preferred?:string)=>void;snap:boolean};
+type Props={project:Project;sceneId:string;enterScene:(sceneId:string)=>void;selection:Selection;select:(s:Selection)=>void;commit:Commit;onSelectedNodes:(ids:string[])=>void;onAppearance:(preferred?:string)=>void;snap:boolean;
+  modern:boolean;colors:boolean; camera:React.RefObject<(()=>Viewport)|null>;locate:React.RefObject<((id:string,onlyIfHidden?:boolean)=>void)|null>};
 
-function Canvas({project,sceneId,enterScene,selection,select,commit,onSelectedNodes,onAppearance,snap}:Props){
+function Canvas({project,sceneId,enterScene,selection,select,commit,onSelectedNodes,onAppearance,snap,modern,colors,locate,camera}:Props){
+  const overview=useStore(state=>state.transform[2]<.62);
+  const [labels,setLabels]=useState(true);
+  const [map,setMap]=useState(false);
   const [nodes,setNodes,onNodesChange]=useNodesState<FlowNode>([]);const [edges,setEdges,onEdgesChange]=useEdgesState<FlowEdge>([]);
   const flow=useReactFlow<FlowNode,FlowEdge>();const current=useRef(project);current.current=project;
+  const viewport=project.view.scenes[sceneId].viewport;
+  const {fitWidth,manualMove,reveal}=useSceneCamera({modern,sceneId,projectId:project.projectId,viewport});
+  useImperativeHandle(camera,()=>flow.getViewport,[flow]);
   const baseDrag=useRef(project.revision);
   const visibleGroup=(nodeId:string)=>{
     let group=project.model.nodes[nodeId]?.groupId;let visible:string|undefined;
     while(group){if(project.view.groups[group]?.collapsed)visible=group;group=project.model.groups[group]?.parentGroupId;}return visible;
   };
+  // 折叠组中的成员没有 DOM，定位其最外层可见分组，保留原来的折叠状态。
+  useImperativeHandle(locate,()=>(id,onlyIfHidden=false)=>{
+    const group=project.model.groups[id];
+    let visible=visibleGroup(id)||id;
+    let parent=group?.parentGroupId;
+    while(parent){
+      if(project.view.groups[parent]?.collapsed)visible=parent;
+      parent=project.model.groups[parent]?.parentGroupId;
+    }
+    reveal(visible,onlyIfHidden);
+  });
   useEffect(()=>{
     const previous=new Map(nodes.map(n=>[n.id,n]));
     const newNodes:FlowNode[]=[];
@@ -105,13 +159,21 @@ function Canvas({project,sceneId,enterScene,selection,select,commit,onSelectedNo
       if(project.model.nodes[sourceNode].sceneId!==sceneId)continue;
       const source=visibleGroup(sourceNode)||sourceNode,target=visibleGroup(targetNode)||targetNode;
       if(source===target&&source!==sourceNode)continue;
-      newEdges.push({id:edge.id,source,target,sourceHandle:edge.sourcePortId,targetHandle:edge.targetPortId,type:'routed',label:edge.label,selected:edges.find(e=>e.id===edge.id)?.selected,data:{kind:edge.kind,view:project.view.edges[edge.id]||{}},markerEnd:{type:'arrowclosed' as any,color:edge.kind==='control'?'#b69ce7':edge.kind==='transition'?'#d7a3ba':edge.kind==='force'?'#e7b667':'#58c9c3'}});
+      newEdges.push({id:edge.id,source,target,sourceHandle:edge.sourcePortId,targetHandle:edge.targetPortId,type:'routed',label:edge.label,selected:edges.find(e=>e.id===edge.id)?.selected,data:{kind:edge.kind,view:project.view.edges[edge.id]||{}},markerEnd:{type:MarkerType.ArrowClosed,color:signalColor(edge.kind)}});
+    }
+    // 按真实横坐标分五批显现。只设置首次进入时的延迟，拖动时由 React Flow 持有位置。
+    if(newNodes.length){
+      const xs=newNodes.map(n=>n.position.x);
+      const first=Math.min(...xs), width=Math.max(1,Math.max(...xs)-first);
+      for(const n of newNodes){
+        const band=Math.round((n.position.x-first)*4/width);
+        n.style={...n.style,...{'--arrival':band*38+'ms','--return':(4-band)*38+'ms'}};
+      }
     }
     setNodes(newNodes);setEdges(newEdges);
   // Rebuild only from committed state; transient drags stay local until pointer-up.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[project,sceneId]);
-  useEffect(()=>{const timer=setTimeout(()=>flow.setViewport(project.view.scenes[sceneId].viewport),30);return()=>clearTimeout(timer);},[project.projectId,sceneId]);
   const actions=useMemo<Actions>(()=>({select,enter:enterScene,resize:(nodeId,position,width,height,revision)=>{void commit([{op:'view.node.update',id:nodeId,changes:{position,width,height}}],'调整说明板尺寸',revision);},toggle:groupId=>{void commit([{op:'view.group.update',id:groupId,changes:{collapsed:!current.current.view.groups[groupId].collapsed}}],'切换分组展开');},route:(edgeId,points)=>{void commit([{op:'view.edge.update',id:edgeId,changes:{waypoints:points}}],'调整连线路径');}}),[commit,select,enterScene]);
   const connect=useCallback((connection:Connection)=>{if(connection.sourceHandle&&connection.targetHandle)void commit([{op:'edge.add',value:newEdge(connection.sourceHandle,connection.targetHandle)}],'连接端口');},[commit]);
   const selectionChanged=useCallback(({nodes:selected}:{nodes:FlowNode[]})=>onSelectedNodes(selected.map(n=>n.id)),[onSelectedNodes]);
@@ -137,27 +199,57 @@ function Canvas({project,sceneId,enterScene,selection,select,commit,onSelectedNo
     if(operations.length)void commit(operations,'移动功能块/分组',baseDrag.current);
   };
   const moveEnd=(_event:any,viewport:Viewport)=>{
+    if(modern && !manualMove(viewport))return;
     const old=current.current.view.scenes[sceneId]?.viewport;
     if(old&&(Math.abs(old.x-viewport.x)>1||Math.abs(old.y-viewport.y)>1||Math.abs(old.zoom-viewport.zoom)>0.005))void commit([{op:'viewport.update',id:sceneId,changes:viewport}],'保存当前视图视角');
   };
   const inspectedId=selection?.kind==='port'?project.model.ports[selection.id]?.nodeId:selection?.kind==='node'||selection?.kind==='group'?selection.id:undefined;
+  const renderedEdges=useMemo(()=>{
+    if(!modern)return edges;
+    const focus = inspectedId ? visibleGroup(inspectedId)||inspectedId : undefined;
+    const matches = (edge:FlowEdge) => selection?.kind==='port'
+      ? edge.sourceHandle===selection.id || edge.targetHandle===selection.id
+      : selection?.kind==='edge' ? edge.id===selection.id
+      : !!focus && (edge.source===focus || edge.target===focus);
+    const trace = edges.some(matches);
+    return edges.map(edge=>{
+      const highlighted=matches(edge);
+      const traceKey=highlighted && selection ? selection.kind+':'+selection.id : undefined;
+      return {...edge,markerEnd:{type:MarkerType.ArrowClosed,color:signalColor(edge.data?.kind,true)},
+        data:{...edge.data!,modern,focused:selection?.kind==='edge' && edge.id===selection.id,
+          highlighted,muted:trace && !highlighted,traceKey}};
+    });
+  },[edges,modern,selection,inspectedId,project]);
+
+  const numbers=useMemo(()=>new Map([...Object.values(project.model.groups),...Object.values(project.model.nodes)]
+    .filter(item=>item.sceneId===sceneId).map((item,index)=>[item.id,index+1])),[project,sceneId]);
   const renderedNodes=useMemo(()=>nodes.map(node=>({...node,
-    zIndex:node.data.kind==='annotation'&&node.id===inspectedId?2:node.zIndex,
-    data:{...node.data,inspected:node.id===inspectedId,
-      appearance:node.data.group?project.view.groups[node.id]?.appearance:project.view.nodes[node.id]?.appearance},
-  })),[nodes,inspectedId,project.view]);
-  return <ActionsContext.Provider value={actions}><ReactFlow<FlowNode,FlowEdge> nodes={renderedNodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
+    // 详情选中与 Ctrl 多选可以并存。让当前查看的说明板浮在 React Flow 抬高的多选节点之上。
+    zIndex:node.data.kind==='annotation'&&node.id===inspectedId?(modern?1100:2):node.zIndex,
+    data:{...node.data,inspected:node.id===inspectedId,ordinal:modern?numbers.get(node.id):undefined,
+      appearance:modern&&!colors?undefined:node.data.group?project.view.groups[node.id]?.appearance:project.view.nodes[node.id]?.appearance},
+  })),[nodes,inspectedId,project.view,modern,colors,numbers]);
+  const canvasClass = modern ? [!labels && 'without-labels',overview && 'overview'].filter(Boolean).join(' ') : '';
+  return <ActionsContext.Provider value={actions}><ReactFlow<FlowNode,FlowEdge> defaultViewport={viewport} nodes={renderedNodes} edges={renderedEdges} className={canvasClass} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
     onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={connect}
     onNodeClick={(_,node)=>select({kind:project.model.groups[node.id]?'group':'node',id:node.id})} onEdgeClick={(_,edge)=>select({kind:'edge',id:edge.id})} onPaneClick={()=>select(null)}
     onNodeContextMenu={(event,node)=>{event.preventDefault();onAppearance(node.id);}}
     onSelectionContextMenu={(event,nodes)=>{event.preventDefault();onAppearance(nodes[0]?.id);}}
-    onNodeDoubleClick={(_,node)=>{if(node.data.detailSceneId)enterScene(node.data.detailSceneId);else void flow.fitView({nodes:[{id:node.id}],minZoom:0.85,maxZoom:1,padding:0.5,duration:200});}}
+    onNodeDoubleClick={(_,node)=>{if(node.data.detailSceneId)enterScene(node.data.detailSceneId);else void flow.fitView({nodes:[{id:node.id}],minZoom:0.85,maxZoom:1,padding:0.5,duration:modern?motion(200):200});}}
     onNodeDragStart={()=>{baseDrag.current=current.current.revision;}} onNodeDragStop={saveDrag} onMoveEnd={moveEnd}
     onSelectionChange={selectionChanged}
     onNodesDelete={()=>{}} deleteKeyCode={null} zoomOnDoubleClick={false} selectionMode={SelectionMode.Partial} selectionKeyCode="Shift" multiSelectionKeyCode="Control"
     snapToGrid={snap} snapGrid={[20,20]} minZoom={0.15} maxZoom={2} onlyRenderVisibleElements={false} proOptions={{hideAttribution:true}}>
+    {modern ? <>
+      <Background color="var(--grid-dot)" gap={20} size={1.2}/>
+      <CanvasTools labels={labels} toggle={()=>setLabels(!labels)} map={map} toggleMap={()=>setMap(!map)}
+        fitWidth={()=>fitWidth()}/>
+      {map && <MiniMap<FlowNode> nodeColor={n=>n.data.inspected?'var(--accent)':n.data.appearance?.header || n.data.appearance?.background || 'var(--muted)'}
+        maskColor="var(--map-mask)" nodeBorderRadius={0} pannable zoomable/>}
+    </> : <>
     <Background color="#303a43" gap={22} size={1}/><Controls showInteractive={false}/><MiniMap<FlowNode> nodeColor={n=>n.data.appearance?.header||n.data.appearance?.background||(n.data.kind==='control'?'#766386':'#477775')} maskColor="rgba(13,18,23,.65)" pannable zoomable/>
     <Panel position="top-right"><button className="canvas-fit" onClick={()=>void flow.fitView({padding:0.12,duration:250})}><Maximize size={14}/>适应画布</button></Panel>
+    </>}
   </ReactFlow></ActionsContext.Provider>;
 }
 export default function GraphCanvas(props:Props){return <ReactFlowProvider><Canvas {...props}/></ReactFlowProvider>;}

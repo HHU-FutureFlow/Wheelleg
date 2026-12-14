@@ -14,6 +14,9 @@
 #define _USER_LIB_H
 
 #include "stdint.h"
+#include <math.h>
+#include <string.h>
+#include "general_def.h"
 #include "main.h"
 #include "cmsis_os.h"
 #include "stm32f407xx.h"
@@ -31,7 +34,9 @@
 #define msin(x) (arm_sin_f32(x))
 #define mcos(x) (arm_cos_f32(x))
 
+#ifndef mat
 typedef arm_matrix_instance_f32 mat;
+#endif
 // 若运算速度不够,可以使用q31代替f32,但是精度会降低
 #define MatAdd arm_mat_add_f32
 #define MatSubtract arm_mat_sub_f32
@@ -49,10 +54,30 @@ void MatInit(mat *m, uint8_t row, uint8_t col);
 #define FALSE 0 /**< boolean fails */
 #endif
 
-/* circumference ratio */
-#ifndef PI
-#define PI 3.14159265354f
-#endif
+/* 输入按原采样周期给定系数。首帧预置和重置由持有状态的模块负责。 */
+static inline float LowPassStep(float previous, float sample, float alpha)
+{
+    return previous + alpha * (sample - previous);
+}
+
+/* 最近一圈误差，正负半圈分别映到 -π、+π。与指定下界的关节角窗口分开。 */
+static inline float WrapPi(float angle)
+{
+    return angle - PI2 * roundf(angle / PI2);
+}
+
+static inline float WrapAngleFrom(float angle, float lower)
+{
+    return angle - PI2 * floorf((angle - lower) / PI2);
+}
+
+/* STM32 使用 IEEE 754 binary32，检查指数位以免 -Ofast 消去异常判定。 */
+static inline uint8_t FloatIsFinite(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
 
 #define VAL_LIMIT(val, min, max) \
     do                           \

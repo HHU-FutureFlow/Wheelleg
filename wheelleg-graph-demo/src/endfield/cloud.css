@@ -1,0 +1,61 @@
+html[data-ui=endfield] {
+  & :is(.cloud-hero,.cloud-background) {
+    position: absolute; inset: 0; pointer-events: none; user-select: none; overflow: hidden;
+  }
+  & :is(.cloud-hero,.cloud-background) canvas { width: 100%; height: 100%; display: block; }
+  & .intro-visual .intro-orbit { border-color: #595958; }
+  & .intro-visual .intro-orbit::before { opacity: .76; }
+  & .intro-visual::before, & .canvas-area[data-preview=true]::before {
+    content: ""; position: absolute; inset: 4%; border-radius: 50%;
+    background: repeating-conic-gradient(currentColor 0 .36deg,transparent .36deg 4deg);
+    mask: radial-gradient(closest-side,transparent 95%,#000 95.2% 99.5%,transparent 100%);
+    opacity: .42; pointer-events: none;
+  }
+  & .cloud-background { opacity: .50; transition: opacity 300ms var(--snap); }
+  &[data-theme=dark] .cloud-background { opacity: .44; }
+  & .cloud-background + .react-flow { --xy-background-color: transparent; }
+  /* 远景中连线常不到一个屏幕像素，用固定宽度的底色隔开密集点云。 */
+  & .cloud-background + .react-flow .wire-underlay {
+    stroke: var(--paper); stroke-width: 3.5px; stroke-opacity: .8; vector-effect: non-scaling-stroke;
+  }
+  & .canvas-area[data-preview=false]:has(:is(.is-selected,.react-flow__node.dragging,.react-flow__edge.selected,.edge-label.selected)) .cloud-background { opacity: .25; }
+  & .canvas-area[data-preview=false]:has(.blank-state) .cloud-background { opacity: .07; }
+  & .canvas-area[data-preview=true] {
+    container-type: size;
+    background: var(--paper);
+  }
+  & .canvas-area[data-preview=true]::before { inset: 50% auto auto 50%; width: 82cqmin; aspect-ratio: 1; translate: -50% -50%; opacity: .21; }
+  & .cloud-caption {
+    position: absolute; top: 24px; left: 24px; font-weight: 700; font-stretch: 125%;
+    letter-spacing: .11em; font-size: 11px; color: var(--muted); pointer-events: none;
+  }
+  & .canvas-area[data-preview=true] .cloud-background { opacity: 1; pointer-events: auto; cursor: grab; touch-action: none; }
+  & .canvas-area[data-preview=true] .cloud-background:active { cursor: grabbing; }
+  & .canvas-area[data-preview=true] :is(.react-flow,.blank-state) {
+    visibility: hidden; pointer-events: none; opacity: 0;
+  }
+  & .canvas-area[data-preview=true] .react-flow * { pointer-events: none !important; visibility: hidden !important; }
+  & .canvas-options { display: flex; gap: 5px; }
+  & .canvas-options .cloud-toggle[aria-pressed=true]:not(:hover) { color: var(--panel); background: var(--ink); }
+  & .workspace:has([data-preview=true]) .toolbar-actions { visibility: hidden; }
+  & .workspace:has([data-preview=true]) .scene-breadcrumbs::after { content: "拖动旋转"; white-space: nowrap; font-size: 12px; color: var(--muted); }
+  @container (width < 730px) {
+    & .canvas-options .button { width: 36px; padding: 0; }
+    & .canvas-options .button span { display: none; }
+  }
+  @container (width < 520px) {
+    & .canvas-options { inset: calc(var(--tools) + 10px) 10px auto auto; }
+    & .canvas-options .button { width: 44px; }
+    & .cloud-caption { top: auto; bottom: 24px; }
+  }
+  @container (width < 480px) {
+    & .canvas-options { top: 94px; }
+  }
+  @media (max-width:760px) {
+    & .canvas-options .button { width: 44px; }
+  }
+  @media (prefers-reduced-motion:no-preference) {
+    &[data-motion=full] .canvas-area[data-preview=true]::before { animation: ef-cloud-ring 520ms var(--snap); }
+  }
+}
+@keyframes ef-cloud-ring { from { rotate: -32deg; opacity: 0; } }

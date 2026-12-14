@@ -1,5 +1,6 @@
 #include "chassis_step_leg.h"
-#include "chassis_utils.h" /* rec_wrap_pi, ChaseReferenceSpeed */
+#include "user_lib.h"
+#include "chassis_utils.h" /* ChaseReferenceSpeed */
 #include "grf_observer.h"  /* GRF_AIR_LEFT/RIGHT */
 #include "motor_def.h"     /* LIMIT_MIN_MAX */
 #include <math.h>
@@ -36,14 +37,6 @@ static StepArcTiming_s arc_timing = {
 };
 
 /* ===== 内部工具 ===== */
-
-/* 发布构建使用 -Ofast，直接检查 binary32 指数以保留反馈异常判定。 */
-static uint8_t StepLegFinite(float value)
-{
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    return (bits & 0x7f800000u) != 0x7f800000u;
-}
 
 static uint8_t StepLegPoseReady(float measured_length, float low_error, float upper_length)
 {
@@ -135,7 +128,7 @@ static LegFrictionPlan_s StepLegArcUpdate(volatile StepLegMotion_s *leg,
         leg->phase = StepLegPoseReady(measured_length, low_error, upper_length) ? STEP_LEG_READY : STEP_LEG_ARC_HOLD;
     }
     plan.length_step = leg->length_target - previous_length;
-    plan.theta_speed = rec_wrap_pi(leg->theta_body_target - previous_theta) / CHASSIS_TICK_S;
+    plan.theta_speed = WrapPi(leg->theta_body_target - previous_theta) / CHASSIS_TICK_S;
     return plan;
 }
 
@@ -172,7 +165,7 @@ LegFrictionPlan_s StepLegMotion_Update(volatile StepLegMotion_s *leg, uint8_t hi
         leg->phase = use_arc ? STEP_LEG_ARC : STEP_LEG_BACKSWING;
     }
     /* 命中后先锁轮；等反馈有效才从实际腿长开始生成动作参考。 */
-    if (!StepLegFinite(theta_body) || !StepLegFinite(measured_length) || measured_length <= 0.0f)
+    if (!FloatIsFinite(theta_body) || !FloatIsFinite(measured_length) || measured_length <= 0.0f)
     {
         if (leg->phase == STEP_LEG_READY)
             leg->phase = use_arc ? STEP_LEG_ARC_HOLD : STEP_LEG_RETURN;
@@ -190,12 +183,12 @@ LegFrictionPlan_s StepLegMotion_Update(volatile StepLegMotion_s *leg, uint8_t hi
         }
     }
 
-    const float low_error = rec_wrap_pi(rec_theta_end - theta_body);
+    const float low_error = WrapPi(rec_theta_end - theta_body);
     if (use_arc)
         return StepLegArcUpdate(leg, measured_length, low_error);
 
     const float previous_length = leg->length_target;
-    const float rear_error = rec_wrap_pi(rear_angle - theta_body);
+    const float rear_error = WrapPi(rear_angle - theta_body);
     const uint8_t rear_reached = fabsf(rear_error) <= STEP_LEG_REAR_ALIGN_EPS;
     const uint8_t length_reached = fabsf(measured_length - rec_l_low) <= STEP_LEG_LENGTH_TOL;
 

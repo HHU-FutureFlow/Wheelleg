@@ -5,6 +5,8 @@ import { newPort, sourceLabel, explanationOf } from '../shared/model.ts';
 import type { Selection } from './GraphCanvas.tsx';
 import type { Commit } from './api.ts';
 import { BoardMarkdown } from './AnnotationCard.tsx';
+import { QuickHelp } from './endfield/Workspace.tsx';
+import type { Workspace } from './endfield/useWorkspace.ts';
 
 type Props = { project:Project;selection:Selection;select:(s:Selection)=>void;commit:Commit;copyNode:(id:string)=>void;createDetail:(id:string)=>void;enterScene:(id:string)=>void };
 function Field({label,children,hint}:{label:string;children:React.ReactNode;hint?:string}){return <label className="field"><span>{label}</span>{children}{hint&&<small>{hint}</small>}</label>;}
@@ -24,7 +26,13 @@ function DraftBar({dirty,base,revision,reset}:{dirty:boolean;base:number;revisio
 function NodeEditor({project,node,select,commit,copyNode,createDetail,enterScene,sourceRequest}:Omit<Props,'selection'> & {node:GraphNode;sourceRequest?:Selection}){
   const explanation=explanationOf(node)||{receives:'',process:'',produces:'',decisions:[]};
   const extraMetadata=Object.fromEntries(Object.entries(node.metadata).filter(([key])=>key!=='explanation'));
-  const [tab,setTab]=useState(sourceRequest?'source':'properties');const state=useDraft({label:node.label,description:node.description,kind:node.kind,status:node.status,groupId:node.groupId||'',receives:explanation.receives,process:explanation.process,produces:explanation.produces,decisions:explanation.decisions.join('\n'),metadata:JSON.stringify(extraMetadata,null,2),sources:JSON.stringify(node.sourceRefs,null,2),width:project.view.nodes[node.id].width||300},project.revision);
+  const tabs = [['properties','属性'],['ports','接口'],['source','关联资料']];
+  const [{tab,step},setPage]=useState({tab:sourceRequest?'source':'properties',step:0});
+  function setTab(key:string) {
+    setPage(prev=>prev.tab===key ? prev : {tab:key,step:Math.sign(
+      tabs.findIndex(([id])=>id===key)-tabs.findIndex(([id])=>id===prev.tab))});
+  }
+  const state=useDraft({label:node.label,description:node.description,kind:node.kind,status:node.status,groupId:node.groupId||'',receives:explanation.receives,process:explanation.process,produces:explanation.produces,decisions:explanation.decisions.join('\n'),metadata:JSON.stringify(extraMetadata,null,2),sources:JSON.stringify(node.sourceRefs,null,2),width:project.view.nodes[node.id].width||300},project.revision);
   useEffect(()=>{if(sourceRequest)setTab('source');},[sourceRequest]);
   const boundary=node.kind.startsWith('boundary-');
   const {draft,edit}=state;const [error,setError]=useState('');
@@ -49,8 +57,10 @@ function NodeEditor({project,node,select,commit,copyNode,createDetail,enterScene
   return <>
     <div className="inspector-title"><span className="eyebrow">功能节点</span><h2>{node.label}</h2><code>{node.id}</code></div>
     {!boundary&&<div className="subview-actions"><button className="button subview-button" disabled={state.dirty} onClick={()=>node.detailSceneId?enterScene(node.detailSceneId):createDetail(node.id)}><ArrowUpRight size={15}/>{node.detailSceneId?'进入子视图':'创建子视图'}</button>{node.detailSceneId&&<small>内部节点、接口映射和布局一起保存、导出。</small>}</div>}
-    <div className="detail-tabs">{[['properties','属性'],['ports','接口'],['source','关联资料']].map(([key,label])=><button key={key} className={tab===key?'active':''} onClick={()=>setTab(key)}>{label}</button>)}</div>
-    <form onSubmit={save} className="detail-form">
+    <div className="detail-tabs" data-tab={tab}>{tabs.map(([key,label])=>
+      <button key={key} className={tab===key?'active':''} aria-pressed={tab===key} onClick={()=>setTab(key)}>{label}</button>
+    )}</div>
+    <form key={tab} onSubmit={save} className="detail-form" data-step={step}>
       <DraftBar dirty={state.dirty} base={state.base} revision={project.revision} reset={state.reset}/>
       {tab==='properties'&&<>
         <Field label="节点名称"><input aria-label="节点名称" value={draft.label} onChange={e=>edit({...draft,label:e.target.value})} required/></Field>
@@ -142,13 +152,23 @@ function GroupEditor({project,group,commit,select}:Omit<Props,'selection'> & {gr
       <button type="submit" className="button primary" disabled={!state.dirty}><Check size={14}/>保存分组修改</button>
     </form><div className="detail-actions"><button className="button danger" onClick={()=>void commit([{op:'group.remove',id:group.id}],'取消分组').then(ok=>ok&&select(null))}>取消分组，保留节点</button></div></>;
 }
-export default function Inspector(props:Props){
-  const {project,selection}=props;
+export default function Inspector(props:Props & {ui:Workspace}){
+  const {project,selection,ui}=props;
   let content;
   if(selection?.kind==='node'&&project.model.nodes[selection.id])content=project.model.nodes[selection.id].kind==='annotation'?<BoardEditor key={selection.id} {...props} node={project.model.nodes[selection.id]}/>:<NodeEditor key={selection.id} {...props} node={project.model.nodes[selection.id]} sourceRequest={selection.panel==='source'?selection:undefined}/>;
   else if(selection?.kind==='port'&&project.model.ports[selection.id])content=<PortEditor key={selection.id} {...props} port={project.model.ports[selection.id]}/>;
   else if(selection?.kind==='edge'&&project.model.edges[selection.id])content=<EdgeEditor key={selection.id} {...props} edge={project.model.edges[selection.id]}/>;
   else if(selection?.kind==='group'&&project.model.groups[selection.id])content=<GroupEditor key={selection.id} {...props} group={project.model.groups[selection.id]}/>;
   else content=<div className="inspector-empty"><Info size={26}/><h2>让关系清晰可见</h2><p>选择一个功能块、端口或连线，查看并编辑详细信息。</p><div className="empty-shortcuts"><span>拖动功能块</span><span>输出 → 输入连线</span><span>Ctrl 多选 · Shift 框选</span></div></div>;
-  return <aside className="inspector"><div className="inspector-bar"><Info size={16}/>详情面板<button className="icon-button" aria-label="取消选择" onClick={()=>props.select(null)}><X size={15}/></button></div><div className="inspector-scroll">{content}</div></aside>;
+  return <aside className="inspector" inert={ui.modern && !ui.detailsOpen}>
+    <div className="inspector-bar"><Info size={16}/>详情面板
+      <button className="icon-button" aria-label="取消选择" title="取消选择" onClick={()=>{
+        props.select(null);
+        ui.setDetails(false);
+      }}><X size={15}/></button>
+    </div>
+    <div className="inspector-scroll" key={selection?.id}>
+      {ui.modern && !selection ? <QuickHelp/> : content}
+    </div>
+  </aside>;
 }

@@ -79,8 +79,8 @@ static void CANCommLostCallback(void *cancomm)
 
 CANCommInstance *CANCommInit(CANComm_Init_Config_s *comm_config)
 {
-    CANCommInstance *ins = (CANCommInstance *)malloc(sizeof(CANCommInstance));
-    memset(ins, 0, sizeof(CANCommInstance));
+    CANCommInstance *ins = calloc(1, sizeof *ins);
+    if (!ins) Error_Handler();
 
     ins->recv_data_len = comm_config->recv_data_len;
     ins->recv_buf_len = comm_config->recv_data_len + CAN_COMM_OFFSET_BYTES; // head + datalen + crc8 + tail

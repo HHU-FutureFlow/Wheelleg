@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <math.h>
-#include "general_def.h" /* PI */
+#include "general_def.h"
 
 /* ===== 常量宏 ===== */
 /* Ldot 一阶 LPF 系数（1kHz 循环），截止约 25 Hz（原 chassis.h 定义, 随 LegVelEst 迁入） */
@@ -19,14 +19,6 @@ typedef struct
     float filt;        /* 低通后的 Ldot */
     uint8_t started;
 } LegVelState_s;
-
-/* ===== 内联工具 ===== */
-
-/* 角度差 wrap 到 ±π（统一状态机连续角跟踪用, 2026-11-09） */
-static inline float rec_wrap_pi(float a)
-{
-    return a - 2.0f * PI * roundf(a / (2.0f * PI));
-}
 
 /* ===== 对外接口 ===== */
 

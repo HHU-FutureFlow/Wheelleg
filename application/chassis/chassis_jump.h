@@ -40,8 +40,7 @@ typedef struct
     float wheel_theta_scale;
     float hip_pitch_scale;
     uint8_t active;
-    uint8_t level_legs;
-    uint8_t suppress_roll_comp; /* 跳跃三相位(蹲伏/蹬伸/收腿)置 1 → 禁用侧倾差模力 */
+    uint8_t suppress_roll_comp; /* 跳跃各阶段（含落地）置 1 → 禁用侧倾差模力 */
     uint8_t restart_lift;
 } ChassisJumpReference_s;
 

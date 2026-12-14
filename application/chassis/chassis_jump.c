@@ -1,7 +1,10 @@
 #include "chassis_jump.h"
+#include "controller.h"
+#include "user_lib.h"
 
 #if WHEELLEG_JUMP_ENABLE
 #include "chassis.h"
+#include "chassis_friction.h" // CHASSIS_TICK_S
 #include <math.h>
 
 /* 动作沿用同事 2026-11-20 源码的速度轨迹和阶段参数。当前工程的 GRF
@@ -142,17 +145,18 @@ volatile uint8_t jump_ready = 0;
  *   dbg_jump_ph_f        : 0=空闲 1=蹲伏 2=蹬伸 3=收腿 4=落地
  *   dbg_push_abort_f     : 蹬伸退出原因码 0=进行中 1=提前离地 2=蹬满 3=不对称 4=超时 5=腿卡住
  *   dbg_shrink_airok_f   : 1 = 已确认真离地，收腿正式开跑
- *   dbg_shrink_hold_f    : 1 = 正在零力滑行等离地
- *   dbg_level_legs_f     : 1 = 差模拉平使能（对应旧的 theta_lvl 相位窗口） */
+ *   dbg_shrink_hold_f    : 1 = 正在零力滑行等离地 */
 volatile float dbg_jump_ph_f      = 0.0f;
 volatile float dbg_push_abort_f   = 0.0f;
 volatile float dbg_shrink_airok_f = 0.0f;
 volatile float dbg_shrink_hold_f  = 0.0f;
-volatile float dbg_level_legs_f   = 0.0f;
 static uint16_t jump_land_total = 0;
 volatile uint16_t s_yaw_reanchor_ramp = 0;
 
-static float squat_integral[2];
+static PIDInstance jump_leg_pid[2] = {
+    {.Kd = JUMP_LEG_KV_VEL, .dt = CHASSIS_TICK_S, .IntegralLimit = 25.0f},
+    {.Kd = JUMP_LEG_KV_VEL, .dt = CHASSIS_TICK_S, .IntegralLimit = 25.0f},
+};
 
 /* 【2026-11-23】"必须松杆才能再跳"锁。
  * 场景: 落地完成/取消/翻倒被打断后杆若仍压着, IDLE 的 can_start && squat_req
@@ -181,7 +185,8 @@ void ChassisJump_Reset(void)
     jump_land_settle = 0;
     jump_land_total = 0;
     s_yaw_reanchor_ramp = 0;
-    squat_integral[0] = squat_integral[1] = 0.0f;
+    PIDSetIntegral(&jump_leg_pid[0], 0);
+    PIDSetIntegral(&jump_leg_pid[1], 0);
 }
 
 static void BeginLengthReturn(float measured_length, ChassisJumpReference_s *ref)
@@ -196,7 +201,8 @@ static void BeginLengthReturn(float measured_length, ChassisJumpReference_s *ref
     jump_land_touched = 0;
     jump_land_settle = 0;
     jump_land_gnd_t = 0;
-    squat_integral[0] = squat_integral[1] = 0.0f;
+    PIDSetIntegral(&jump_leg_pid[0], 0);
+    PIDSetIntegral(&jump_leg_pid[1], 0);
     jump_idle_ramp = measured_length;
     jump_idle_return = 1;
     /* 动作收尾也上锁: 回 IDLE 后杆若还压着, 不允许自动二次起跳。 */
@@ -705,10 +711,6 @@ void ChassisJump_Update(chassis_jump_cmd_e command, const ChassisJumpInput_s *in
     ref->suppress_roll_comp = (jump_ph != JP_IDLE);
     ref->wheel_theta_scale = jump_ph == JP_SQUAT ? jump_squat_tw_theta_scale : 1.0f;
     ref->hip_pitch_scale = jump_ph == JP_PUSH ? jump_push_tp_phi_scale : 1.0f;
-    /* 【2026-11-23】差模拉平 (level_legs) 已彻底停用 —— 它往 l_Tp/r_Tp 加
-     * ±15N·m 差模力矩, 与 LQR 的 Tp 输出抢同一个执行器且无协调。
-     * K 矩阵 sigma_th 0.12 定版后剪刀腿已由 K 解決, 该环多余。
-     * 字段保留但恒 0, dbg_level_legs_f 因此永远读到 0 = 已停用。 */
 
     switch (jump_ph)
     {
@@ -753,7 +755,6 @@ void ChassisJump_Update(chassis_jump_cmd_e command, const ChassisJumpInput_s *in
     dbg_push_abort_f   = (float)jump_push_abort;
     dbg_shrink_airok_f = (float)jump_shrink_airok;
     dbg_shrink_hold_f  = (float)jump_shrink_hold;
-    dbg_level_legs_f   = (float)ref->level_legs;
 }
 
 void ChassisJump_Reanchor(const ten_balance_observation *observe, ten_balance_target *target)
@@ -761,8 +762,8 @@ void ChassisJump_Reanchor(const ten_balance_observation *observe, ten_balance_ta
     if (s_yaw_reanchor_ramp)
     {
         --s_yaw_reanchor_ramp;
-        target->s_target += (observe->s - target->s_target) * 0.02f;
-        target->yaw_target += (observe->yaw - target->yaw_target) * 0.02f;
+        target->s_target = LowPassStep(target->s_target, observe->s, 0.02f);
+        target->yaw_target = LowPassStep(target->yaw_target, observe->yaw, 0.02f);
     }
 }
 
@@ -829,18 +830,14 @@ void ChassisJump_LegForce(const ChassisJumpInput_s *input, const float length_ta
         fabsf(input->velocity[0]) < 0.05f && fabsf(input->velocity[1]) < 0.05f;
     for (uint8_t side = 0; side < 2; ++side)
     {
-        if (integrate)
-        {
-            squat_integral[side] += jump_squat_ki * error[side] * 0.001f;
-            squat_integral[side] = fminf(25.0f, fmaxf(-25.0f, squat_integral[side]));
-        }
-        else
-        {
-            squat_integral[side] = 0.0f;
-        }
-        float pid = leg_kp_pos * error[side] + squat_integral[side]
-                    - JUMP_LEG_KV_VEL * (input->velocity[side] - vref[side]);
-        pid = fminf(limit[side], fmaxf(-limit[side], pid));
+        PIDInstance *leg = &jump_leg_pid[side];
+        leg->Kp = leg_kp_pos;
+        leg->Ki = jump_squat_ki;
+        leg->MaxOut = limit[side];
+        leg->IntegralFrozen = !integrate;
+        if (!integrate) PIDSetIntegral(leg, 0);
+        const float pid = PIDCalculateWithRate(leg, input->length[side], length_target[side],
+                                               input->velocity[side], vref[side]);
         force[side] = feedforward + pid + extra_ff[side];
     }
 }

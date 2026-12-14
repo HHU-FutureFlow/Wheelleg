@@ -13,8 +13,8 @@ static void DecodeServo();
 // 通过此函数注册一个舵机
 ServoInstance *ServoInit(Servo_Init_Config_s *Servo_Init_Config)
 {
-    ServoInstance *servo = (ServoInstance *)malloc(sizeof(ServoInstance));
-    memset(servo, 0, sizeof(ServoInstance));
+    ServoInstance *servo = calloc(1, sizeof *servo);
+    if (!servo) Error_Handler();
     USART_Init_Config_s config;
     servo->servo_type = Servo_Init_Config->servo_type;
     switch (Servo_Init_Config->servo_type)

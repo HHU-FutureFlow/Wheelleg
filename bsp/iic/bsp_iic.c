@@ -3,7 +3,7 @@
 #include "stdlib.h"
 
 static uint8_t idx = 0; // 配合中断以及初始化
-static IICInstance *iic_instance[IIC_DEVICE_CNT] = {NULL};
+static IICInstance *iic_instance[MX_IIC_SLAVE_CNT] = {NULL};
 
 IICInstance *IICRegister(IIC_Init_Config_s *conf)
 {
@@ -11,9 +11,8 @@ IICInstance *IICRegister(IIC_Init_Config_s *conf)
         while (1)                // 酌情增加允许的实例上限,也有可能是内存泄漏
             ;
     // 申请到的空间未必是0, 所以需要手动初始化
-    IICInstance *instance = (IICInstance *)malloc(sizeof(IICInstance));
-    instance = (IICInstance *)malloc(sizeof(IICInstance));
-    memset(instance, 0, sizeof(IICInstance));
+    IICInstance *instance = calloc(1, sizeof *instance);
+    if (!instance) Error_Handler();
 
     instance->dev_address = conf->dev_address << 1; // 地址左移一位,最低位为读写位
     instance->callback = conf->callback;

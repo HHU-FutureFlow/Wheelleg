@@ -65,6 +65,9 @@ typedef struct
     float dt;
 } DJIMotorInstance;
 
+/* DJI 与轮电机功率模块共用反馈解码及离线监测，不注册发送分组。 */
+void DJIMotorRegisterFeedback(DJIMotorInstance *instance, CAN_Init_Config_s *can);
+
 /**
  * @brief 调用此函数注册一个DJI智能电机,需要传递较多的初始化参数,请在application初始化的时候调用此函数
  *        推荐传参时像标准库一样构造initStructure然后传入此函数.

@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "bsp_pwm.h"
 #include "buzzer.h"
 #include "bsp_dwt.h"
@@ -27,8 +28,8 @@ BuzzzerInstance *BuzzerRegister(Buzzer_config_s *config)
     if (config->alarm_level > BUZZER_DEVICE_CNT) // 超过最大实例数,考虑增加或查看是否有内存泄漏
         while (1)
             ;
-    BuzzzerInstance *buzzer_temp = (BuzzzerInstance *)malloc(sizeof(BuzzzerInstance));
-    memset(buzzer_temp, 0, sizeof(BuzzzerInstance));
+    BuzzzerInstance *buzzer_temp = calloc(1, sizeof *buzzer_temp);
+    if (!buzzer_temp) Error_Handler();
 
     buzzer_temp->alarm_level = config->alarm_level;
     buzzer_temp->loudness = config->loudness;

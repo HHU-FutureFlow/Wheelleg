@@ -24,8 +24,14 @@ try{
   page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error'){if(expectingConflict&&m.text().includes('409 (Conflict)'))expectedConflictResponses++;else errors.push(m.text());}});
   const api=async(path,method='GET',body)=>{const r=await fetch(app.url+'/api'+path,{method,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});const d=await r.json();assert.ok(r.ok,JSON.stringify(d));return d;};
   let projectId;const current=async()=>(await api('/projects/'+projectId)).project;
-  await page.goto(app.url);await page.getByRole('heading',{name:'把工程，从这里连接起来'}).waitFor();
+  const classic=process.env.GRAPH_CHECK_UI==='classic';
+  const editorUrl=classic?app.url+'/?ui=classic':app.url;
+  await page.goto(editorUrl);
+  assert.equal(await page.locator('html').getAttribute('data-ui'),classic?'classic':'endfield');
+  await page.getByRole('heading',{name:'把工程，从这里连接起来'}).waitFor();
   projectId=(await api('/projects')).projects[0].projectId;
+  await page.evaluate(()=>document.fonts.ready);
+  await page.waitForTimeout(550);
   await page.screenshot({path:join(screenshots,'blank.png'),fullPage:true});
   await page.getByRole('button',{name:'创建第一个功能块'}).click();
   await page.getByRole('textbox',{name:'节点名称',exact:true}).fill('状态观测');await page.getByRole('button',{name:'保存节点修改'}).click();
@@ -150,7 +156,7 @@ try{
   projectId=await page.evaluate(()=>localStorage.getItem('graph-last-project'));assert.notEqual(projectId,exported.projectId);p=await current();assert.deepEqual(p.model,exported.model);assert.deepEqual(p.view,exported.view);
   await page.reload();await page.getByRole('button',{name:'展开 功能分组'}).waitFor();
   checks.push('real download / import / independent identity / exact model-layout round-trip / reload');
-  const second=await context.newPage();second.on('pageerror',e=>errors.push(e.message));await second.goto(app.url);await second.getByRole('button',{name:'展开 功能分组'}).waitFor();
+  const second=await context.newPage();second.on('pageerror',e=>errors.push(e.message));await second.goto(editorUrl);await second.getByRole('button',{name:'展开 功能分组'}).waitFor();
   await page.locator('.node-navigation').getByRole('button',{name:'状态观测',exact:true}).click();await page.getByRole('textbox',{name:'节点名称',exact:true}).fill('保留未提交草稿');
   p=await current();const layout=structuredClone(p.view);layout.nodes[b].appearance.header='#456789';const patchFile=join(work,'patch.json');await writeFile(patchFile,JSON.stringify({requestId:crypto.randomUUID(),baseRevision:p.revision,actor:'browser-check-agent',summary:'CLI 更新，保留布局',operations:[{op:'node.update',id:a,changes:{label:'Agent 更新后的观测'}},{op:'node.update',id:board.id,changes:{description:'## Agent 更新的说明板\n\n仍然没有信号端口。'}},{op:'view.node.update',id:b,changes:{appearance:{header:'#456789'}}}]}));
   await exec(process.execPath,['scripts/graph-cli.mjs','apply','--project',projectId,'--file',patchFile],{cwd:root,env:{...process.env,GRAPH_URL:app.url,GRAPH_ACCESS_TOKEN:''}});
@@ -206,7 +212,7 @@ try{
   checks.push('old-service version guard shows restart instructions instead of reading v1 data');
   assert.deepEqual(errors,[],errors.join('\n'));
   assert.equal(expectedConflictResponses,1,'one deliberate stale-form 409 is expected');
-  const report={date:new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date()),browser:await browser.version(),executable:executablePath?'system browser':'Playwright Chromium',checks,expectedConflictResponses,errors};
-  await mkdir(join(root,'test-results'),{recursive:true});await writeFile(join(root,'test-results','browser-report.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report,null,2));
+  const report={ui:classic?'classic':'endfield',date:new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date()),browser:await browser.version(),executable:executablePath?'system browser':'Playwright Chromium',checks,expectedConflictResponses,errors};
+  await mkdir(join(root,'test-results'),{recursive:true});await writeFile(join(root,'test-results',classic?'browser-classic-report.json':'browser-report.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report,null,2));
 }catch(error){if(browser){await mkdir(join(root,'test-results'),{recursive:true});for(const context of browser.contexts())for(const page of context.pages()){await page.screenshot({path:join(root,'test-results','browser-failure.png'),fullPage:true}).catch(()=>{});console.error(await page.evaluate(()=>({nodes:document.querySelectorAll('.react-flow__node').length,viewport:document.querySelector('.react-flow__viewport')?.getAttribute('style'),nodesMarkup:document.querySelector('.react-flow__nodes')?.innerHTML.slice(0,2000)})).catch(()=>({})));}}console.error(error);console.error(JSON.stringify({checks,errors},null,2));process.exitCode=1;}
 finally{await browser?.close();await app?.close();assert.equal(dirname(resolve(work)),resolve(tmpdir()));assert.ok(basename(work).startsWith('project-graph-ui space-'));await rm(work,{recursive:true,force:true});}
